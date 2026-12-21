@@ -2,7 +2,8 @@
 Type=Application
 Name=Neewer Light
 Comment=Control the NEEWER-GL1C light
-Exec=/home/marcus/Projects/neewer-light/neewer.py
+Exec=neewer-light
 Icon=display-brightness
 Terminal=false
+StartupWMClass=Neewer-light
 Categories=Utility;

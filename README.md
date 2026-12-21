@@ -2,10 +2,18 @@
 
 Desktop control for a NEEWER-GL1C light over Bluetooth LE (Linux).
 
-    ./neewer.py          # open the app
-    ./neewer.py --test   # check the command encoding
+## Install (Arch, CachyOS)
 
-Needs `uv` (it installs `bleak` on first run) and BlueZ.
+    makepkg -si          # build and install; run again to update
+    sudo pacman -R neewer-light   # uninstall
+
+Then open **Neewer Light** from the application menu, or run `neewer-light`.
+
+## Run from source
+
+    ./neewer.py          # needs uv
+    ./neewer.py --test   # self-check
+
 Close the Neewer phone app first: the light accepts one connection at a time.
 
 Pick a colour on the wheel (click, drag or arrow keys), or use the White tab.

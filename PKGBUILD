@@ -1,16 +1,26 @@
 # Local package: build and install with `makepkg -sif` from this folder.
 pkgname=neewer-light
-pkgver=1.1.0
+pkgver=2.0.0
 pkgrel=1
 pkgdesc="Control a NEEWER-GL1C light over Bluetooth LE"
-arch=('any')
+arch=('x86_64')
 url="https://server.thelordm.com/marcus/neewer-light"
-depends=('python' 'python-bleak' 'tk' 'bluez' 'bluez-utils' 'noto-fonts')
-options=('!debug')
+# the libraries after bluez are loaded at run time by the window toolkit
+depends=('dbus' 'bluez' 'libglvnd' 'libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxi' 'libxkbcommon-x11')
+makedepends=('cargo')
+options=('!debug' '!lto')
+
+build() {
+    cd "$startdir"
+    cargo build --release --locked
+}
+
+check() {
+    cd "$startdir"
+    cargo test --release --locked
+}
 
 package() {
-    install -Dm755 "$startdir/neewer.py" "$pkgdir/usr/bin/neewer-light"
-    # the installed copy uses system packages, not uv
-    sed -i '1s|.*|#!/usr/bin/python|' "$pkgdir/usr/bin/neewer-light"
+    install -Dm755 "$startdir/target/release/neewer-light" -t "$pkgdir/usr/bin"
     install -Dm644 "$startdir/neewer-light.desktop" -t "$pkgdir/usr/share/applications"
 }

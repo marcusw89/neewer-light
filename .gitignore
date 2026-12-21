@@ -1,4 +1,4 @@
 /pkg/
 /src/
 *.pkg.tar.*
-__pycache__/
+/target/

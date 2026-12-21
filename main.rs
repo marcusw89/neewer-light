@@ -1,0 +1,644 @@
+//! Control a NEEWER-GL1C light over Bluetooth LE.
+use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}, sync::{Arc, Mutex, mpsc}, thread, time::Duration};
+
+use bluer::{Adapter, AdapterEvent, Device, Uuid, gatt::{WriteOp, remote::{Characteristic, CharacteristicWriteRequest}}};
+use eframe::egui::{self, Color32, Key, Sense, Stroke, vec2};
+use futures::StreamExt;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+const NAME: &str = "NEEWER-GL1C";
+const WRITE_UUID: Uuid = Uuid::from_u128(0x69400002_b5a3_f393_e0a9_e50e24dcca99);
+const BG: Color32 = Color32::from_rgb(0x16, 0x17, 0x1b);
+const CARD: Color32 = Color32::from_rgb(0x22, 0x24, 0x2a);
+const ACCENT: Color32 = Color32::from_rgb(0x5b, 0x8c, 0xff);
+
+fn packet(tag: u8, data: &[u8]) -> Vec<u8> {
+    let mut body = vec![0x78, tag, data.len() as u8];
+    body.extend_from_slice(data);
+    body.push(body.iter().fold(0, |sum, b| sum.wrapping_add(*b)));
+    body
+}
+
+fn power(on: bool) -> Vec<u8> {
+    packet(0x81, &[if on { 1 } else { 2 }])
+}
+
+fn color([hue, sat, bri]: [u16; 3]) -> Vec<u8> {
+    let [low, high] = hue.to_le_bytes();
+    packet(0x86, &[low, high, sat as u8, bri as u8])
+}
+
+fn white([bri, kelvin]: [u16; 2]) -> Vec<u8> {
+    // 50 = no green/magenta tint
+    packet(0x87, &[bri as u8, (kelvin / 100) as u8, 50, 0, 0])
+}
+
+/// Effect number - 1 -> (name, parameters in the order the light expects them).
+/// Layouts follow NeewerLite; welding, INT loop and TV screen follow NeewerLite-Python.
+const EFFECTS: [(&str, &[&str]); 17] = [
+    ("Lightning", &["bri", "temp", "speed"]),
+    ("Paparazzi", &["bri", "temp", "gm", "speed"]),
+    ("Defective bulb", &["bri", "temp", "gm", "speed"]),
+    ("Explosion", &["bri", "temp", "gm", "speed", "sparks"]),
+    ("Welding", &["low", "bri", "temp", "gm", "speed"]),
+    ("CCT flash", &["bri", "temp", "gm", "speed"]),
+    ("Hue flash", &["bri", "hue", "sat", "speed"]),
+    ("CCT pulse", &["bri", "temp", "gm", "speed"]),
+    ("Hue pulse", &["bri", "hue", "sat", "speed"]),
+    ("Cop car", &["bri", "car", "speed"]),
+    ("Candlelight", &["low", "bri", "temp", "gm", "speed", "sparks"]),
+    ("Hue loop", &["bri", "hue", "hue2", "speed"]),
+    ("CCT loop", &["bri", "temp", "temp2", "speed"]),
+    ("INT loop", &["hsi", "low", "bri", "hue", "zero", "speed"]),
+    ("TV screen", &["low", "bri", "temp", "gm", "speed"]),
+    ("Fireworks", &["bri", "mix", "speed", "sparks"]),
+    ("Party", &["bri", "mix", "speed"]),
+];
+/// Sent as is, no control.
+const FIXED: [(&str, u16); 3] = [("gm", 50), ("hsi", 1), ("zero", 0)];
+
+/// (key, title, lowest, highest, start)
+const CONTROLS: [(&str, &str, u16, u16, u16); 11] = [
+    ("low", "Lowest brightness", 0, 100, 10),
+    ("bri", "Brightness", 0, 100, 30),
+    ("temp", "Temperature", 29, 70, 56),
+    ("temp2", "Second temperature", 29, 70, 32),
+    ("hue", "Hue", 0, 360, 0),
+    ("hue2", "Second hue", 0, 360, 240),
+    ("sat", "Saturation", 0, 100, 100),
+    ("car", "Colours", 0, 4, 2),
+    ("mix", "Colours", 0, 2, 2),
+    ("speed", "Speed", 1, 10, 5),
+    ("sparks", "Sparks", 1, 10, 5),
+];
+const CAR: [&str; 5] = ["Red", "Blue", "Red and blue", "White and blue", "Red, blue, white"];
+const MIX: [&str; 3] = ["Single colour", "Colour", "Combined"];
+
+/// Parameters of an effect that have a slider.
+fn controls(number: u16) -> impl Iterator<Item = &'static str> {
+    EFFECTS[number as usize - 1].1.iter().copied().filter(|key| !FIXED.iter().any(|f| f.0 == *key))
+}
+
+fn effect(number: u16, values: &BTreeMap<&str, u16>) -> Vec<u8> {
+    let mut data = vec![number as u8];
+    for key in EFFECTS[number as usize - 1].1 {
+        let value = FIXED.iter().find(|f| f.0 == *key).map_or_else(|| values[key], |f| f.1);
+        data.push(value as u8);
+        if key.starts_with("hue") {
+            data.push((value >> 8) as u8);
+        }
+    }
+    packet(0x8b, &data)
+}
+
+/// {name: [mode, slider values]}
+type Presets = BTreeMap<String, (String, Vec<u16>)>;
+
+fn presets_path() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/neewer-light/presets.json")
+}
+
+/// A damaged file is an error, so it is never saved over.
+fn load_presets(path: &Path) -> io::Result<Presets> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Presets::new()),
+        Err(error) => return Err(error),
+    };
+    let presets: Presets = serde_json::from_str(&text)?;
+    for (mode, values) in presets.values() {
+        let expected = match mode.as_str() {
+            "colour" => Some(3),
+            "white" => Some(2),
+            "effect" => values.first().filter(|n| (1..=17).contains(*n)).map(|n| 1 + controls(*n).count()),
+            _ => None,
+        };
+        if expected != Some(values.len()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad preset values: {mode} {values:?}")));
+        }
+    }
+    Ok(presets)
+}
+
+fn save_presets(presets: &Presets, path: &Path) -> io::Result<()> {
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let temp = path.with_extension("json.tmp");
+    fs::write(&temp, serde_json::to_string_pretty(presets)?)?;
+    fs::rename(temp, path) // never leaves a half-written file
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind { Power, Colour, White, Effect }
+
+#[derive(Clone)]
+struct Status(Arc<Mutex<String>>, egui::Context);
+
+impl Status {
+    fn set(&self, text: impl Into<String>) {
+        *self.0.lock().unwrap() = text.into();
+        self.1.request_repaint();
+    }
+    fn get(&self) -> String {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+async fn find_light(adapter: &Adapter) -> bluer::Result<Option<Device>> {
+    // A light already connected to this PC does not advertise, so look there first.
+    for address in adapter.device_addresses().await? {
+        let device = adapter.device(address)?;
+        if device.name().await?.as_deref() == Some(NAME) && device.is_connected().await? {
+            return Ok(Some(device));
+        }
+    }
+    let events = adapter.discover_devices_with_changes().await?;
+    let search = async {
+        futures::pin_mut!(events);
+        while let Some(event) = events.next().await {
+            if let AdapterEvent::DeviceAdded(address) = event {
+                let device = adapter.device(address)?;
+                // BlueZ remembers absent devices; only one that is advertising has a signal strength.
+                if device.name().await?.as_deref() == Some(NAME) && device.rssi().await?.is_some() {
+                    return Ok(Some(device));
+                }
+            }
+        }
+        Ok(None)
+    };
+    tokio::time::timeout(Duration::from_secs(10), search).await.unwrap_or(Ok(None))
+}
+
+async fn connect(status: &Status) -> Result<(Device, Characteristic), String> {
+    let text = |error: bluer::Error| error.to_string();
+    status.set("Searching for light...");
+    let adapter = bluer::Session::new().await.map_err(text)?.default_adapter().await.map_err(text)?;
+    let device = find_light(&adapter).await.map_err(text)?.ok_or("Light not found. Is it on, with its phone app closed?")?;
+    if !device.is_connected().await.map_err(text)? {
+        device.connect().await.map_err(text)?;
+    }
+    for service in device.services().await.map_err(text)? {
+        for characteristic in service.characteristics().await.map_err(text)? {
+            if characteristic.uuid().await.map_err(text)? == WRITE_UUID {
+                status.set("Connected");
+                return Ok((device, characteristic));
+            }
+        }
+    }
+    Err("The light has no control channel".into())
+}
+
+/// Keep only the newest command of each kind; the latest action is sent last.
+fn queue(pending: &mut Vec<(Kind, Vec<u8>)>, command: (Kind, Vec<u8>)) {
+    pending.retain(|(kind, _)| *kind != command.0);
+    pending.push(command);
+}
+
+/// Bluetooth worker. Ends, disconnecting, when the sender is dropped.
+async fn run_link(mut commands: UnboundedReceiver<(Kind, Vec<u8>)>, status: Status) {
+    let mut link: Option<(Device, Characteristic)> = None;
+    let mut pending = Vec::new();
+    let request = CharacteristicWriteRequest { op_type: WriteOp::Command, ..Default::default() };
+    loop {
+        let result: Result<(), String> = async {
+            if !match &link { Some((device, _)) => device.is_connected().await.unwrap_or(false), None => false } {
+                link = Some(connect(&status).await?);
+            }
+            loop {
+                while let Ok(command) = commands.try_recv() {
+                    queue(&mut pending, command);
+                }
+                if pending.is_empty() {
+                    return Ok(());
+                }
+                let (_, data) = pending.remove(0);
+                let (_, characteristic) = link.as_ref().unwrap();
+                characteristic.write_ext(&data, &request).await.map_err(|e| e.to_string())?;
+                tokio::time::sleep(Duration::from_millis(50)).await; // the light drops commands sent faster than this
+            }
+        }
+        .await;
+        if let Err(error) = result {
+            pending.clear();
+            link = None;
+            while commands.try_recv().is_ok() {}
+            status.set(format!("{error} (move a control to retry)"));
+        }
+        let Some(command) = commands.recv().await else { break };
+        queue(&mut pending, command);
+    }
+    if let Some((device, _)) = link {
+        let _ = device.disconnect().await; // closing anyway
+    }
+}
+
+/// Point relative to the wheel centre -> (hue, saturation).
+fn wheel_pick(dx: f32, dy: f32, radius: f32) -> (u16, u16) {
+    let hue = (-dy).atan2(dx).to_degrees().round().rem_euclid(360.0) as u16;
+    (hue, (dx.hypot(dy) / radius * 100.0).round().min(100.0) as u16)
+}
+
+fn wheel_point(hue: u16, sat: u16, radius: f32) -> egui::Vec2 {
+    let angle = f32::from(hue).to_radians();
+    vec2(angle.cos(), -angle.sin()) * radius * f32::from(sat) / 100.0
+}
+
+fn to_colour(hue: u16, sat: u16) -> Color32 {
+    let channel = |offset: f32| {
+        let k = (offset + f32::from(hue) / 60.0) % 6.0;
+        ((1.0 - f32::from(sat) / 100.0 * k.min(4.0 - k).clamp(0.0, 1.0)) * 255.0).round() as u8
+    };
+    Color32::from_rgb(channel(5.0), channel(3.0), channel(1.0))
+}
+
+/// Angle is hue, distance from the centre is saturation. Click, drag or use the arrow keys.
+fn colour_wheel(ui: &mut egui::Ui, [hue, sat, _]: &mut [u16; 3]) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(260.0, 260.0), Sense::click_and_drag());
+    let (centre, radius) = (rect.center(), rect.width() / 2.0 - 10.0);
+    let before = (*hue, *sat);
+
+    if response.clicked() || response.drag_started() {
+        response.request_focus();
+    }
+    if let Some(point) = response.interact_pointer_pos() {
+        (*hue, *sat) = wheel_pick(point.x - centre.x, point.y - centre.y, radius);
+    }
+    if response.has_focus() {
+        let arrows = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+        ui.memory_mut(|m| m.set_focus_lock_filter(response.id, arrows));
+        ui.input(|input| {
+            if input.key_pressed(Key::ArrowLeft) { *hue = (*hue + 5) % 360 }
+            if input.key_pressed(Key::ArrowRight) { *hue = (*hue + 355) % 360 }
+            if input.key_pressed(Key::ArrowUp) { *sat = (*sat + 5).min(100) }
+            if input.key_pressed(Key::ArrowDown) { *sat = sat.saturating_sub(5) }
+        });
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::ColorWell, true, format!("Colour wheel: hue {hue}, saturation {sat}"))
+    });
+
+    // A fan from white in the middle: colour is linear in saturation, and in hue between degrees.
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(centre, Color32::WHITE);
+    for degree in 0..360 {
+        mesh.colored_vertex(centre + wheel_point(degree, 100, radius), to_colour(degree, 100));
+        mesh.add_triangle(0, u32::from(degree) + 1, (u32::from(degree) + 1) % 360 + 1);
+    }
+    ui.painter().add(mesh);
+    if response.has_focus() {
+        ui.painter().circle_stroke(centre, radius + 5.0, Stroke::new(2.0, ACCENT));
+    }
+    let marker = centre + wheel_point(*hue, *sat, radius);
+    ui.painter().circle(marker, 9.0, to_colour(*hue, *sat), Stroke::new(3.0, Color32::WHITE));
+    before != (*hue, *sat)
+}
+
+/// Labelled slider; `shown` is the formatted value.
+fn slider(ui: &mut egui::Ui, title: &str, value: &mut u16, low: u16, high: u16, shown: impl Fn(u16) -> String) -> bool {
+    ui.add_space(6.0);
+    let label = ui.horizontal(|ui| {
+        let label = ui.label(title);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(shown(*value)));
+        label
+    });
+    ui.spacing_mut().slider_width = ui.available_width();
+    ui.add(egui::Slider::new(value, low..=high).show_value(false)).labelled_by(label.inner.id).changed()
+}
+
+fn accent_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(egui::RichText::new(text).color(Color32::from_rgb(0x0b, 0x10, 0x20))).fill(ACCENT)
+}
+
+struct App {
+    commands: Option<UnboundedSender<(Kind, Vec<u8>)>>,
+    closed: mpsc::Receiver<()>,
+    status: Status,
+    tab: Kind,
+    colour: [u16; 3],
+    white: [u16; 2], // brightness, kelvin
+    effect: u16,
+    fx: BTreeMap<&'static str, u16>,
+    path: PathBuf,
+    presets: Presets,
+    broken: Option<String>,
+    name: String,
+    selected: Option<String>,
+}
+
+impl App {
+    fn new(ctx: egui::Context) -> Self {
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = BG;
+        visuals.selection.bg_fill = ACCENT;
+        visuals.selection.stroke.color = Color32::from_rgb(0x0b, 0x10, 0x20);
+        visuals.slider_trailing_fill = true;
+        ctx.set_theme(egui::Theme::Dark);
+        ctx.set_visuals(visuals);
+        ctx.all_styles_mut(|style| style.spacing.button_padding = vec2(14.0, 6.0));
+
+        let status = Status(Arc::new(Mutex::new("Starting...".into())), ctx);
+        let (commands, receiver) = unbounded_channel();
+        let (done, closed) = mpsc::channel();
+        let worker_status = status.clone();
+        thread::spawn(move || {
+            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime.block_on(run_link(receiver, worker_status)),
+                Err(error) => worker_status.set(format!("Bluetooth is off: {error}")),
+            }
+            let _ = done.send(());
+        });
+
+        let path = presets_path();
+        let (presets, broken) = match load_presets(&path) {
+            Ok(presets) => (presets, None),
+            Err(error) => (Presets::new(), Some(format!("Presets are off, could not read {}: {error}", path.display()))),
+        };
+        if let Some(message) = &broken {
+            status.set(message.clone());
+        }
+        App {
+            commands: Some(commands),
+            closed,
+            status,
+            tab: Kind::Colour,
+            colour: [0, 100, 30],
+            white: [30, 5600],
+            effect: 1,
+            fx: CONTROLS.iter().map(|c| (c.0, c.4)).collect(),
+            path,
+            presets,
+            broken,
+            name: String::new(),
+            selected: None,
+        }
+    }
+
+    fn send(&self, kind: Kind, data: Vec<u8>) {
+        if let Some(commands) = &self.commands {
+            let _ = commands.send((kind, data));
+        }
+    }
+
+    /// Send what the given tab currently shows.
+    fn apply(&self, kind: Kind) {
+        let data = match kind {
+            Kind::Colour => color(self.colour),
+            Kind::White => white(self.white),
+            Kind::Effect => effect(self.effect, &self.fx),
+            Kind::Power => return,
+        };
+        self.send(kind, data);
+    }
+
+    fn current(&self) -> (String, Vec<u16>) {
+        let (mode, values) = match self.tab {
+            Kind::White => ("white", self.white.to_vec()),
+            Kind::Effect => {
+                let values = [self.effect].into_iter().chain(controls(self.effect).map(|key| self.fx[key]));
+                ("effect", values.collect())
+            }
+            _ => ("colour", self.colour.to_vec()),
+        };
+        (mode.into(), values)
+    }
+
+    fn use_preset(&mut self, label: &str) {
+        let Some((mode, values)) = self.presets.get(label).cloned() else { return };
+        self.tab = match mode.as_str() {
+            "colour" => {
+                self.colour = [values[0].min(360), values[1].min(100), values[2].min(100)];
+                Kind::Colour
+            }
+            "white" => {
+                self.white = [values[0].min(100), values[1].clamp(2900, 7000)];
+                Kind::White
+            }
+            _ => {
+                self.effect = values[0];
+                for (key, value) in controls(values[0]).zip(&values[1..]) {
+                    let range = CONTROLS.iter().find(|c| c.0 == key).unwrap();
+                    self.fx.insert(key, (*value).clamp(range.2, range.3));
+                }
+                Kind::Effect
+            }
+        };
+        self.apply(self.tab);
+    }
+
+    fn store(&mut self, changed: Presets) {
+        if let Some(message) = &self.broken {
+            return self.status.set(message.clone());
+        }
+        match save_presets(&changed, &self.path) {
+            Ok(()) => self.presets = changed,
+            Err(error) => self.status.set(format!("Could not save presets: {error}")),
+        }
+    }
+
+    fn save(&mut self) {
+        let label = self.name.trim().to_owned();
+        if label.is_empty() {
+            return self.status.set("Type a preset name first");
+        }
+        let mut changed = self.presets.clone();
+        changed.insert(label, self.current());
+        self.store(changed);
+    }
+
+    fn tabs(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            for (kind, title) in [(Kind::Colour, "Colour"), (Kind::White, "White"), (Kind::Effect, "Effects")] {
+                ui.selectable_value(&mut self.tab, kind, title);
+            }
+        });
+        ui.separator();
+        let mut changed = false;
+        match self.tab {
+            Kind::White => {
+                let [bri, kelvin] = &mut self.white;
+                changed |= slider(ui, "Brightness", bri, 0, 100, |v| format!("{v}%"));
+                let mut hundreds = *kelvin / 100;
+                if slider(ui, "Temperature", &mut hundreds, 29, 70, |v| format!("{v}00 K")) {
+                    *kelvin = hundreds * 100;
+                    changed = true;
+                }
+            }
+            Kind::Effect => {
+                egui::ScrollArea::vertical().max_height(132.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for (index, (title, _)) in EFFECTS.iter().enumerate() {
+                        let number = index as u16 + 1;
+                        if ui.selectable_label(self.effect == number, *title).clicked() {
+                            self.effect = number;
+                            changed = true;
+                        }
+                    }
+                });
+                for key in controls(self.effect) {
+                    let &(_, title, low, high, _) = CONTROLS.iter().find(|c| c.0 == key).unwrap();
+                    let value = self.fx.get_mut(key).unwrap();
+                    changed |= slider(ui, title, value, low, high, |v| match key {
+                        "low" | "bri" | "sat" => format!("{v}%"),
+                        "temp" | "temp2" => format!("{v}00 K"),
+                        "hue" | "hue2" => format!("{v}\u{b0}"),
+                        "car" => CAR[v as usize].into(),
+                        "mix" => MIX[v as usize].into(),
+                        _ => v.to_string(),
+                    });
+                }
+            }
+            _ => {
+                ui.vertical_centered(|ui| changed |= colour_wheel(ui, &mut self.colour));
+                changed |= slider(ui, "Brightness", &mut self.colour[2], 0, 100, |v| format!("{v}%"));
+            }
+        }
+        if changed {
+            self.apply(self.tab);
+        }
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            let kind = match self.tab { Kind::White => "white", Kind::Effect => "effect", _ => "colour" };
+            if ui.add(accent_button(&format!("Use {kind}"))).clicked() {
+                self.apply(self.tab);
+            }
+            if ui.button("Save as preset").clicked() {
+                self.save();
+            }
+        });
+    }
+
+    fn saved(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Presets");
+        let label = ui.label("Name (an existing one is replaced)");
+        ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(f32::INFINITY)).labelled_by(label.id);
+        let mut wanted = None;
+        ui.horizontal(|ui| {
+            if ui.button("Apply").clicked() {
+                wanted = self.selected.clone();
+            }
+            if ui.button("Delete").clicked() {
+                if let Some(label) = self.selected.take() {
+                    let mut changed = self.presets.clone();
+                    changed.remove(&label);
+                    self.store(changed);
+                }
+            }
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            for label in self.presets.keys() {
+                let row = ui.selectable_label(self.selected.as_ref() == Some(label), label);
+                if row.clicked() {
+                    self.selected = Some(label.clone());
+                    self.name = label.clone();
+                }
+                // double-click, or Enter on the focused row
+                if row.double_clicked() || (row.has_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                    wanted = Some(label.clone());
+                }
+            }
+        });
+        if let Some(label) = wanted {
+            self.use_preset(&label);
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        let margin = |fill| egui::Frame::new().fill(fill).inner_margin(12);
+        egui::Panel::top("header").frame(margin(BG)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Neewer GL1C");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Off").clicked() {
+                        self.send(Kind::Power, power(false));
+                    }
+                    if ui.add(accent_button("On")).clicked() {
+                        self.send(Kind::Power, power(true));
+                    }
+                });
+            });
+        });
+        egui::Panel::bottom("status").frame(margin(BG)).show(ui, |ui| {
+            ui.weak(self.status.get());
+        });
+        egui::Panel::right("presets").exact_size(230.0).resizable(false).frame(margin(BG)).show(ui, |ui| self.saved(ui));
+        egui::CentralPanel::default().frame(margin(CARD)).show(ui, |ui| self.tabs(ui));
+    }
+
+    fn on_exit(&mut self) {
+        self.commands = None;
+        let _ = self.closed.recv_timeout(Duration::from_secs(5));
+    }
+}
+
+fn main() -> eframe::Result {
+    let viewport = egui::ViewportBuilder::default()
+        .with_app_id("neewer-light")
+        .with_title("Neewer GL1C")
+        .with_inner_size([540.0, 720.0])
+        .with_resizable(false);
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    eframe::run_native("neewer-light", options, Box::new(|cc| Ok(Box::new(App::new(cc.egui_ctx.clone())))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn packets() {
+        assert_eq!(hex(&power(true)), "78810101fb");
+        assert_eq!(hex(&power(false)), "78810102fc");
+        assert_eq!(hex(&color([0, 100, 30])), "7886040000641e84");
+        assert_eq!(color([360, 100, 30])[3..5], [0x68, 0x01]);
+        assert!(hex(&white([30, 5600])).starts_with("7887051e38320000"));
+        let values = BTreeMap::from([("bri", 30), ("temp", 56), ("speed", 5), ("hue", 0), ("hue2", 360)]);
+        assert!(hex(&effect(1, &values)).starts_with("788b04011e3805"));
+        assert!(hex(&effect(12, &values)).starts_with("788b070c1e0000680105"));
+        let all: BTreeMap<_, _> = CONTROLS.iter().map(|c| (c.0, 1)).collect();
+        for number in 1..=17 {
+            effect(number, &all);
+        }
+    }
+
+    #[test]
+    fn wheel() {
+        assert_eq!(wheel_pick(100.0, 0.0, 100.0), (0, 100));
+        assert_eq!(wheel_pick(0.0, -50.0, 100.0), (90, 50));
+        assert_eq!(wheel_pick(0.0, 500.0, 100.0), (270, 100)); // dragging outside the wheel
+        let point = wheel_point(210, 80, 120.0);
+        assert_eq!(wheel_pick(point.x, point.y, 120.0), (210, 80));
+        assert_eq!(to_colour(0, 100), Color32::from_rgb(255, 0, 0));
+        assert_eq!(to_colour(120, 50), Color32::from_rgb(128, 255, 128));
+    }
+
+    #[test]
+    fn newest_command_of_each_kind_wins() {
+        let mut pending = Vec::new();
+        for command in [(Kind::Colour, vec![1]), (Kind::Power, vec![2]), (Kind::Colour, vec![3])] {
+            queue(&mut pending, command);
+        }
+        assert!(pending.iter().map(|c| c.1[0]).eq([2, 3]));
+    }
+
+    #[test]
+    fn presets_round_trip_and_reject_damage() {
+        let folder = std::env::temp_dir().join(format!("neewer-test-{}", std::process::id()));
+        let path = folder.join("sub/presets.json");
+        assert!(load_presets(&path).unwrap().is_empty());
+        let presets = Presets::from([("desk".into(), ("white".into(), vec![30, 5600]))]);
+        save_presets(&presets, &path).unwrap();
+        assert_eq!(load_presets(&path).unwrap(), presets);
+        for bad in [r#"{"x":["white",[1]]}"#, r#"{"x":["effect",[99]]}"#, r#"{"x":["effect",[]]}"#, "{"] {
+            fs::write(&path, bad).unwrap();
+            assert!(load_presets(&path).is_err(), "{bad}");
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+}

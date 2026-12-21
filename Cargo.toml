@@ -1,0 +1,16 @@
+[package]
+name = "neewer-light"
+version = "2.0.0"
+edition = "2024"
+
+# Sources sit at the top level: makepkg uses ./src as its own work folder.
+[[bin]]
+name = "neewer-light"
+path = "main.rs"
+
+[dependencies]
+bluer = { version = "0.17", features = ["bluetoothd"] }
+eframe = "0.38"
+futures = "0.3"
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync", "time"] }

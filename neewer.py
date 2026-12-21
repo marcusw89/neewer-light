@@ -43,6 +43,46 @@ def white(bri, kelvin):
     return packet(0x87, bri, kelvin // 100, 50, 0, 0)
 
 
+# Effect number -> (name, parameters in the order the light expects them).
+# Layouts follow NeewerLite; welding, INT loop and TV screen follow NeewerLite-Python.
+_CCT = ("bri", "temp", "gm", "speed")
+_HUE = ("bri", "hue", "sat", "speed")
+EFFECTS = {
+    1: ("Lightning", ("bri", "temp", "speed")),
+    2: ("Paparazzi", _CCT),
+    3: ("Defective bulb", _CCT),
+    4: ("Explosion", (*_CCT, "sparks")),
+    5: ("Welding", ("low", *_CCT)),
+    6: ("CCT flash", _CCT),
+    7: ("Hue flash", _HUE),
+    8: ("CCT pulse", _CCT),
+    9: ("Hue pulse", _HUE),
+    10: ("Cop car", ("bri", "car", "speed")),
+    11: ("Candlelight", ("low", *_CCT, "sparks")),
+    12: ("Hue loop", ("bri", "hue", "hue2", "speed")),
+    13: ("CCT loop", ("bri", "temp", "temp2", "speed")),
+    14: ("INT loop", ("hsi", "low", "bri", "hue", "zero", "speed")),
+    15: ("TV screen", ("low", *_CCT)),
+    16: ("Fireworks", ("bri", "mix", "speed", "sparks")),
+    17: ("Party", ("bri", "mix", "speed")),
+}
+FIXED = {"gm": 50, "hsi": 1, "zero": 0}  # sent as is, no control
+CAR = ("Red", "Blue", "Red and blue", "White and blue", "Red, blue, white")
+MIX = ("Single colour", "Colour", "Combined")
+
+
+def controls(number):
+    return [key for key in EFFECTS[number][1] if key not in FIXED]
+
+
+def effect(number, values):
+    data = [number]
+    for key in EFFECTS[number][1]:
+        value = FIXED[key] if key in FIXED else values[key]
+        data += [value & 0xFF, value >> 8] if key in ("hue", "hue2") else [value]
+    return packet(0x8B, *data)
+
+
 def load_presets(path=PRESETS):
     """Return {name: [mode, slider values]}. A damaged file raises, so it is never saved over."""
     try:
@@ -50,7 +90,10 @@ def load_presets(path=PRESETS):
     except FileNotFoundError:
         return {}
     for mode, values in presets.values():
-        if len(values) != SLIDER_COUNT[mode] or not all(type(v) is int for v in values):
+        if not all(type(v) is int for v in values):
+            raise ValueError(f"bad preset values: {values}")
+        expected = 1 + len(controls(values[0])) if mode == "effect" else SLIDER_COUNT[mode]
+        if len(values) != expected:
             raise ValueError(f"bad preset values: {values}")
     return presets
 
@@ -265,6 +308,8 @@ def main():
     white_tab = ttk.Frame(tabs, style="Card.TFrame", padding=16)
     tabs.add(colour_tab, text="Colour")
     tabs.add(white_tab, text="White")
+    effect_tab = ttk.Frame(tabs, style="Card.TFrame", padding=16)
+    tabs.add(effect_tab, text="Effects")
     percent = "{}%".format
 
     def send_colour():
@@ -279,7 +324,50 @@ def main():
     white_bri = slider(white_tab, "Brightness", 0, 100, 30, percent, send_white)
     temperature = slider(white_tab, "Temperature", 29, 70, 56, lambda v: f"{v * 100} K", send_white)
 
-    for tab, apply, kind in ((colour_tab, send_colour, "colour"), (white_tab, send_white, "white")):
+    chosen = [1]  # effect number
+
+    def send_effect():
+        link.send("effect", effect(chosen[0], {key: fx[key].get() for key in controls(chosen[0])}))
+
+    effects = tk.Listbox(effect_tab, height=6, exportselection=False, bg=BG, fg=TEXT, selectbackground=ACCENT,
+                         selectforeground="#0b1020", font=FONT, borderwidth=8, relief="flat", activestyle="none",
+                         highlightthickness=1, highlightbackground=BG, highlightcolor=ACCENT)
+    effects.insert("end", *(name for name, _ in EFFECTS.values()))
+    effects.pack(fill="x")
+
+    fx, boxes = {}, {}
+    for key, title, low, high, start, show in (
+            ("low", "Lowest brightness", 0, 100, 10, percent), ("bri", "Brightness", 0, 100, 30, percent),
+            ("temp", "Temperature", 29, 70, 56, lambda v: f"{v * 100} K"),
+            ("temp2", "Second temperature", 29, 70, 32, lambda v: f"{v * 100} K"),
+            ("hue", "Hue", 0, 360, 0, "{}\u00b0".format), ("hue2", "Second hue", 0, 360, 240, "{}\u00b0".format),
+            ("sat", "Saturation", 0, 100, 100, percent), ("car", "Colours", 0, 4, 2, CAR.__getitem__),
+            ("mix", "Colours", 0, 2, 2, MIX.__getitem__), ("speed", "Speed", 1, 10, 5, str),
+            ("sparks", "Sparks", 1, 10, 5, str)):
+        boxes[key] = ttk.Frame(effect_tab, style="Card.TFrame")
+        fx[key] = slider(boxes[key], title, low, high, start, show, send_effect)
+
+    def show_effect(number):
+        chosen[0] = number
+        index = list(EFFECTS).index(number)
+        effects.selection_clear(0, "end")
+        effects.selection_set(index)
+        effects.see(index)
+        for box in boxes.values():
+            box.pack_forget()
+        for key in controls(number):
+            boxes[key].pack(fill="x")
+
+    def picked(_):
+        if effects.curselection():
+            show_effect(list(EFFECTS)[effects.curselection()[0]])
+            send_effect()
+
+    effects.bind("<<ListboxSelect>>", picked)
+    show_effect(1)
+
+    for tab, apply, kind in ((colour_tab, send_colour, "colour"), (white_tab, send_white, "white"),
+                             (effect_tab, send_effect, "effect")):
         row = ttk.Frame(tab, style="Card.TFrame")
         row.pack(side="bottom", fill="x", pady=(16, 0))
         ttk.Button(row, text=f"Use {kind}", style="Accent.TButton", command=apply).pack(side="left")
@@ -288,6 +376,8 @@ def main():
     def current(kind):
         if kind == "colour":
             return [wheel.hue, wheel.sat, colour_bri.get()]
+        if kind == "effect":
+            return [chosen[0], *(fx[key].get() for key in controls(chosen[0]))]
         return [white_bri.get(), temperature.get() * 100]
 
     try:
@@ -330,6 +420,12 @@ def main():
             colour_bri.set(values[2])
             tabs.select(colour_tab)
             send_colour()
+        elif kind == "effect":
+            show_effect(values[0])
+            for key, value in zip(controls(values[0]), values[1:]):
+                fx[key].set(value)
+            tabs.select(effect_tab)
+            send_effect()
         else:
             white_bri.set(values[0])
             temperature.set(values[1] // 100)
@@ -377,6 +473,10 @@ def test():
     assert wheel_pick(0, -50, 100) == (90, 50)
     assert wheel_pick(0, 500, 100) == (270, 100)  # dragging outside the wheel
     assert wheel_pick(*wheel_point(210, 80, 120), 120) == (210, 80)
+    assert effect(1, {"bri": 30, "temp": 56, "speed": 5})[:-1].hex() == "788b04011e3805"
+    assert effect(12, {"bri": 30, "hue": 0, "hue2": 360, "speed": 5})[:-1].hex() == "788b070c1e0000680105"
+    for number in EFFECTS:
+        effect(number, dict.fromkeys(controls(number), 1))
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "sub/presets.json"
         assert load_presets(path) == {}

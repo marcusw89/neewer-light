@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Neewer Light
+Comment=Control the NEEWER-GL1C light
+Exec=/home/marcus/Projects/neewer-light/neewer.py
+Icon=display-brightness
+Terminal=false
+Categories=Utility;

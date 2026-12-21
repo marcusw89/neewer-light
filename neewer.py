@@ -1,17 +1,20 @@
-#!/usr/bin/env -S uv run --script
+#!/usr/bin/env -S uv run --python-preference only-system --script
 # /// script
 # requires-python = ">=3.11"
 # dependencies = ["bleak"]
 # ///
 """Control a NEEWER-GL1C light over Bluetooth LE."""
 import asyncio
+import colorsys
 import json
+import math
 import os
 import subprocess
 import sys
 import tempfile
 import threading
 import tkinter as tk
+from tkinter import ttk
 from pathlib import Path
 
 from bleak import BleakClient, BleakScanner
@@ -126,44 +129,166 @@ class Link:
                 pass  # closing anyway
 
 
+def wheel_pick(dx, dy, radius):
+    """Point relative to the wheel centre -> (hue, saturation)."""
+    hue = round(math.degrees(math.atan2(-dy, dx))) % 360
+    return hue, min(100, round(math.hypot(dx, dy) / radius * 100))
+
+
+def wheel_point(hue, sat, radius):
+    angle = math.radians(hue)
+    return math.cos(angle) * radius * sat / 100, -math.sin(angle) * radius * sat / 100
+
+
+def to_hex(hue, sat):
+    return "#%02x%02x%02x" % tuple(round(c * 255) for c in colorsys.hsv_to_rgb(hue / 360, sat / 100, 1))
+
+
+BG, CARD, TEXT, MUTED, ACCENT = "#16171b", "#22242a", "#eceef2", "#9a9faa", "#5b8cff"
+FONT = ("Noto Sans", 10)
+
+
+def apply_theme(root):
+    root.configure(bg=BG)
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure(".", background=BG, foreground=TEXT, font=FONT, borderwidth=0, focuscolor=ACCENT,
+                    bordercolor=CARD, lightcolor=CARD, darkcolor=CARD, troughcolor=BG)
+    style.configure("Card.TFrame", background=CARD)
+    style.configure("Card.TLabel", background=CARD)
+    style.configure("Muted.TLabel", foreground=MUTED)
+    style.configure("Title.TLabel", font=("Noto Sans", 15, "bold"))
+    style.configure("TButton", background="#30333b", padding=(14, 7))
+    style.map("TButton", background=[("active", "#3d414b")])
+    style.configure("Accent.TButton", background=ACCENT, foreground="#0b1020")
+    style.map("Accent.TButton", background=[("active", "#7aa2ff")])
+    style.configure("TNotebook", tabmargins=0)
+    style.configure("TNotebook.Tab", background=BG, foreground=MUTED, padding=(22, 8))
+    style.map("TNotebook.Tab", background=[("selected", CARD)], foreground=[("selected", TEXT)],
+              lightcolor=[("selected", CARD)], padding=[("selected", (22, 8))])
+    style.configure("Horizontal.TScale", background=ACCENT, troughcolor=BG, lightcolor=ACCENT, darkcolor=ACCENT, bordercolor=BG, gripcount=0)
+    style.map("Horizontal.TScale", background=[("active", "#7aa2ff")])
+    style.configure("TEntry", fieldbackground=BG, insertcolor=TEXT, padding=6)
+
+
+class ColourWheel(tk.Canvas):
+    """Angle is hue, distance from the centre is saturation. Click, drag or use the arrow keys."""
+
+    def __init__(self, parent, size, on_change):
+        super().__init__(parent, width=size, height=size, bg=CARD, highlightthickness=2,
+                         highlightbackground=CARD, highlightcolor=ACCENT, takefocus=True, cursor="crosshair")
+        self.radius, self.centre = size // 2 - 10, size // 2
+        self.on_change = on_change
+        self.image = tk.PhotoImage(width=size, height=size)
+        rows = []
+        for y in range(size):
+            row = []
+            for x in range(size):
+                dx, dy = x - self.centre, y - self.centre
+                inside = math.hypot(dx, dy) <= self.radius
+                row.append(to_hex(*wheel_pick(dx, dy, self.radius)) if inside else CARD)
+            rows.append("{%s}" % " ".join(row))
+        self.image.put(" ".join(rows))
+        self.create_image(2, 2, image=self.image, anchor="nw")
+        self.marker = self.create_oval(0, 0, 0, 0, outline="white", width=3)
+        self.set(0, 100)
+        self.bind("<Button-1>", self._pointer)
+        self.bind("<B1-Motion>", self._pointer)
+        for key, dh, ds in (("Left", 5, 0), ("Right", -5, 0), ("Up", 0, 5), ("Down", 0, -5)):
+            self.bind(f"<{key}>", lambda _, dh=dh, ds=ds: self._pick((self.hue + dh) % 360, max(0, min(100, self.sat + ds))))
+
+    def set(self, hue, sat):
+        self.hue, self.sat = hue, sat
+        dx, dy = wheel_point(hue, sat, self.radius)
+        x, y, r = self.centre + 2 + dx, self.centre + 2 + dy, 9
+        self.coords(self.marker, x - r, y - r, x + r, y + r)
+        self.itemconfigure(self.marker, fill=to_hex(hue, sat))
+
+    def _pick(self, hue, sat):
+        self.set(hue, sat)
+        self.on_change()
+
+    def _pointer(self, event):
+        self.focus_set()
+        self._pick(*wheel_pick(event.x - self.centre - 2, event.y - self.centre - 2, self.radius))
+
+
+def slider(parent, title, low, high, start, show, on_change):
+    """Labelled slider. Returns its IntVar; show() formats the value."""
+    value, text = tk.IntVar(value=start), tk.StringVar()
+    value.trace_add("write", lambda *_: text.set(show(value.get())))
+    value.set(start)
+    head = ttk.Frame(parent, style="Card.TFrame")
+    head.pack(fill="x", pady=(10, 2))
+    ttk.Label(head, text=title, style="Card.TLabel").pack(side="left")
+    ttk.Label(head, textvariable=text, style="Card.TLabel").pack(side="right")
+
+    def moved(raw):
+        value.set(round(float(raw)))
+        on_change()
+
+    def jump(event):  # click anywhere on the track to go there
+        event.widget.focus_set()
+        moved(low + (high - low) * max(0, min(1, event.x / event.widget.winfo_width())))
+        return "break"
+
+    scale = ttk.Scale(parent, from_=low, to=high, value=start, command=moved, takefocus=True)
+    scale.pack(fill="x")
+    scale.bind("<Button-1>", jump)
+    scale.bind("<B1-Motion>", jump)
+    value.trace_add("write", lambda *_: scale.configure(value=value.get()))
+    return value
+
+
 def main():
-    root = tk.Tk()
+    root = tk.Tk(className="neewer-light")
     root.title("Neewer GL1C")
-    status = tk.StringVar(value="Starting...")
-    latest = [status.get()]
+    apply_theme(root)
+    size = round(260 * max(1, root.winfo_fpixels("1i") / 96))  # keep the wheel usable on HiDPI
+    latest = ["Starting..."]
+    status = tk.StringVar(value=latest[0])
     link = Link(lambda text: latest.__setitem__(0, text))
 
     def poll():  # Tk must only be touched from its own thread
         status.set(latest[0])
         root.after(100, poll)
 
-    buttons = tk.Frame(root)
-    buttons.pack(pady=8)
-    for label, on in (("On", True), ("Off", False)):
-        tk.Button(buttons, text=label, width=8, command=lambda on=on: link.send("power", power(on))).pack(side="left", padx=4)
+    header = ttk.Frame(root, padding=(16, 14, 16, 10))
+    header.grid(row=0, column=0, columnspan=2, sticky="ew")
+    ttk.Label(header, text="Neewer GL1C", style="Title.TLabel").pack(side="left")
+    ttk.Button(header, text="Off", command=lambda: link.send("power", power(False))).pack(side="right")
+    ttk.Button(header, text="On", style="Accent.TButton", command=lambda: link.send("power", power(True))).pack(side="right", padx=8)
 
-    ready = False
-    modes = {}  # mode -> (scales, apply)
+    tabs = ttk.Notebook(root)
+    tabs.grid(row=1, column=0, padx=(16, 8), sticky="nsew")
+    colour_tab = ttk.Frame(tabs, style="Card.TFrame", padding=16)
+    white_tab = ttk.Frame(tabs, style="Card.TFrame", padding=16)
+    tabs.add(colour_tab, text="Colour")
+    tabs.add(white_tab, text="White")
+    percent = "{}%".format
 
-    def group(title, sliders, kind, build):
-        frame = tk.LabelFrame(root, text=title, padx=8, pady=4)
-        frame.pack(fill="x", padx=8, pady=4)
-        scales = []
+    def send_colour():
+        link.send("colour", color(wheel.hue, wheel.sat, colour_bri.get()))
 
-        def apply(_=None):
-            if ready:
-                link.send(kind, build(*(s.get() for s in scales)))
+    def send_white():
+        link.send("white", white(white_bri.get(), temperature.get() * 100))
 
-        for label, low, high, start, step in sliders:
-            scale = tk.Scale(frame, label=label, from_=low, to=high, resolution=step, orient="horizontal", length=320, command=apply)
-            scale.set(start)
-            scale.pack()
-            scales.append(scale)
-        modes[kind] = (scales, apply)
-        row = tk.Frame(frame)
-        row.pack(pady=4)
-        tk.Button(row, text=f"Use {title.lower()}", command=apply).pack(side="left", padx=4)
-        tk.Button(row, text="Save as preset", command=lambda: save(kind)).pack(side="left", padx=4)
+    wheel = ColourWheel(colour_tab, size, send_colour)
+    wheel.pack()
+    colour_bri = slider(colour_tab, "Brightness", 0, 100, 30, percent, send_colour)
+    white_bri = slider(white_tab, "Brightness", 0, 100, 30, percent, send_white)
+    temperature = slider(white_tab, "Temperature", 29, 70, 56, lambda v: f"{v * 100} K", send_white)
+
+    for tab, apply, kind in ((colour_tab, send_colour, "colour"), (white_tab, send_white, "white")):
+        row = ttk.Frame(tab, style="Card.TFrame")
+        row.pack(side="bottom", fill="x", pady=(16, 0))
+        ttk.Button(row, text=f"Use {kind}", style="Accent.TButton", command=apply).pack(side="left")
+        ttk.Button(row, text="Save as preset", command=lambda kind=kind: save(kind)).pack(side="right")
+
+    def current(kind):
+        if kind == "colour":
+            return [wheel.hue, wheel.sat, colour_bri.get()]
+        return [white_bri.get(), temperature.get() * 100]
 
     try:
         presets, broken = load_presets(), None
@@ -190,49 +315,53 @@ def main():
             latest[0] = "Type a preset name first"
             name.focus_set()
             return
-        store({**presets, label: [kind, [s.get() for s in modes[kind][0]]]})
+        store({**presets, label: [kind, current(kind)]})
 
     def selected():
         picked = listbox.curselection()
         return listbox.get(picked[0]) if picked else None
 
     def use(_=None):
-        if label := selected():
-            kind, values = presets[label]
-            scales, apply = modes[kind]
-            for scale, value in zip(scales, values):
-                scale.set(value)
-            apply()
+        if not (label := selected()):
+            return
+        kind, values = presets[label]
+        if kind == "colour":
+            wheel.set(values[0], values[1])
+            colour_bri.set(values[2])
+            tabs.select(colour_tab)
+            send_colour()
+        else:
+            white_bri.set(values[0])
+            temperature.set(values[1] // 100)
+            tabs.select(white_tab)
+            send_white()
 
     def delete():
         if label := selected():
             store({k: v for k, v in presets.items() if k != label})
 
-    saved = tk.LabelFrame(root, text="Presets (saving an existing name replaces it)", padx=8, pady=4)
-    saved.pack(side="right", fill="y", padx=8, pady=4)
-    tk.Label(saved, text="Name").pack(anchor="w")
-    name = tk.Entry(saved)
+    saved = ttk.Frame(root, padding=(8, 0, 16, 0))
+    saved.grid(row=1, column=1, sticky="nsew")
+    ttk.Label(saved, text="Presets", style="Title.TLabel").pack(anchor="w")
+    ttk.Label(saved, text="Name (an existing one is replaced)", style="Muted.TLabel").pack(anchor="w", pady=(8, 4))
+    name = ttk.Entry(saved, font=FONT)
     name.pack(fill="x")
-    listbox = tk.Listbox(saved, exportselection=False)
-    listbox.pack(fill="both", expand=True, pady=4)
+    listbox = tk.Listbox(saved, exportselection=False, bg=CARD, fg=TEXT, selectbackground=ACCENT, font=FONT,
+                         selectforeground="#0b1020", borderwidth=8, relief="flat", activestyle="none",
+                         highlightthickness=1, highlightbackground=CARD, highlightcolor=ACCENT)
+    listbox.pack(fill="both", expand=True, pady=8)
     listbox.insert("end", *sorted(presets))
     listbox.bind("<Double-Button-1>", use)
     listbox.bind("<Return>", use)
     listbox.bind("<<ListboxSelect>>", lambda _: selected() and (name.delete(0, "end"), name.insert(0, selected())))
-    tk.Button(saved, text="Apply", command=use).pack(side="left", padx=4)
-    tk.Button(saved, text="Delete", command=delete).pack(side="right", padx=4)
+    ttk.Button(saved, text="Apply", command=use).pack(side="left")
+    ttk.Button(saved, text="Delete", command=delete).pack(side="right")
     if broken:
         latest[0] = broken
 
-    group("Colour", [("Hue", 0, 360, 0, 1), ("Saturation", 0, 100, 100, 1), ("Brightness", 0, 100, 30, 1)], "colour", color)
-    group("White", [("Brightness", 0, 100, 30, 1), ("Temperature (K)", 2900, 7000, 5600, 100)], "white", white)
-    tk.Label(root, textvariable=status, wraplength=340).pack(pady=6)
-
-    def enable():  # ignore the callbacks Tk fires while first drawing the sliders
-        nonlocal ready
-        ready = True
-
-    root.after(500, enable)
+    ttk.Label(root, textvariable=status, style="Muted.TLabel", padding=(16, 10), wraplength=size * 2).grid(
+        row=2, column=0, columnspan=2, sticky="w")
+    root.resizable(False, False)
     poll()
     root.protocol("WM_DELETE_WINDOW", lambda: (link.close(), root.destroy()))
     root.mainloop()
@@ -244,6 +373,10 @@ def test():
     assert color(0, 100, 30).hex() == "7886040000641e84"
     assert color(360, 100, 30)[3:5] == bytes([0x68, 0x01])
     assert white(30, 5600)[:-1].hex() == "7887051e38320000"
+    assert wheel_pick(100, 0, 100) == (0, 100)
+    assert wheel_pick(0, -50, 100) == (90, 50)
+    assert wheel_pick(0, 500, 100) == (270, 100)  # dragging outside the wheel
+    assert wheel_pick(*wheel_point(210, 80, 120), 120) == (210, 80)
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "sub/presets.json"
         assert load_presets(path) == {}

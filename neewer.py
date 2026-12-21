@@ -5,15 +5,21 @@
 # ///
 """Control a NEEWER-GL1C light over Bluetooth LE."""
 import asyncio
+import json
+import os
 import subprocess
 import sys
+import tempfile
 import threading
 import tkinter as tk
+from pathlib import Path
 
 from bleak import BleakClient, BleakScanner
 
 NAME = "NEEWER-GL1C"
 WRITE_UUID = "69400002-b5a3-f393-e0a9-e50e24dcca99"
+PRESETS = Path.home() / ".config/neewer-light/presets.json"
+SLIDER_COUNT = {"colour": 3, "white": 2}
 
 
 def packet(tag, *data):
@@ -32,6 +38,26 @@ def color(hue, sat, bri):
 def white(bri, kelvin):
     # 50 = no green/magenta tint
     return packet(0x87, bri, kelvin // 100, 50, 0, 0)
+
+
+def load_presets(path=PRESETS):
+    """Return {name: [mode, slider values]}. A damaged file raises, so it is never saved over."""
+    try:
+        presets = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    for mode, values in presets.values():
+        if len(values) != SLIDER_COUNT[mode] or not all(type(v) is int for v in values):
+            raise ValueError(f"bad preset values: {values}")
+    return presets
+
+
+def save_presets(presets, path=PRESETS):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temp = tempfile.mkstemp(dir=path.parent)
+    with os.fdopen(handle, "w") as file:
+        json.dump(presets, file, indent=2)
+    os.replace(temp, path)  # never leaves a half-written file
 
 
 async def find_light():
@@ -117,6 +143,7 @@ def main():
         tk.Button(buttons, text=label, width=8, command=lambda on=on: link.send("power", power(on))).pack(side="left", padx=4)
 
     ready = False
+    modes = {}  # mode -> (scales, apply)
 
     def group(title, sliders, kind, build):
         frame = tk.LabelFrame(root, text=title, padx=8, pady=4)
@@ -132,7 +159,70 @@ def main():
             scale.set(start)
             scale.pack()
             scales.append(scale)
-        tk.Button(frame, text=f"Use {title.lower()}", command=apply).pack(pady=4)
+        modes[kind] = (scales, apply)
+        row = tk.Frame(frame)
+        row.pack(pady=4)
+        tk.Button(row, text=f"Use {title.lower()}", command=apply).pack(side="left", padx=4)
+        tk.Button(row, text="Save as preset", command=lambda: save(kind)).pack(side="left", padx=4)
+
+    try:
+        presets, broken = load_presets(), None
+    except Exception as error:
+        presets, broken = {}, f"Presets are off, could not read {PRESETS}: {error}"
+
+    def store(changed):
+        if broken:
+            latest[0] = broken
+            return
+        try:
+            save_presets(changed)
+        except OSError as error:
+            latest[0] = f"Could not save presets: {error}"
+            return
+        presets.clear()
+        presets.update(changed)
+        listbox.delete(0, "end")
+        listbox.insert("end", *sorted(presets))
+
+    def save(kind):
+        label = name.get().strip()
+        if not label:
+            latest[0] = "Type a preset name first"
+            name.focus_set()
+            return
+        store({**presets, label: [kind, [s.get() for s in modes[kind][0]]]})
+
+    def selected():
+        picked = listbox.curselection()
+        return listbox.get(picked[0]) if picked else None
+
+    def use(_=None):
+        if label := selected():
+            kind, values = presets[label]
+            scales, apply = modes[kind]
+            for scale, value in zip(scales, values):
+                scale.set(value)
+            apply()
+
+    def delete():
+        if label := selected():
+            store({k: v for k, v in presets.items() if k != label})
+
+    saved = tk.LabelFrame(root, text="Presets (saving an existing name replaces it)", padx=8, pady=4)
+    saved.pack(side="right", fill="y", padx=8, pady=4)
+    tk.Label(saved, text="Name").pack(anchor="w")
+    name = tk.Entry(saved)
+    name.pack(fill="x")
+    listbox = tk.Listbox(saved, exportselection=False)
+    listbox.pack(fill="both", expand=True, pady=4)
+    listbox.insert("end", *sorted(presets))
+    listbox.bind("<Double-Button-1>", use)
+    listbox.bind("<Return>", use)
+    listbox.bind("<<ListboxSelect>>", lambda _: selected() and (name.delete(0, "end"), name.insert(0, selected())))
+    tk.Button(saved, text="Apply", command=use).pack(side="left", padx=4)
+    tk.Button(saved, text="Delete", command=delete).pack(side="right", padx=4)
+    if broken:
+        latest[0] = broken
 
     group("Colour", [("Hue", 0, 360, 0, 1), ("Saturation", 0, 100, 100, 1), ("Brightness", 0, 100, 30, 1)], "colour", color)
     group("White", [("Brightness", 0, 100, 30, 1), ("Temperature (K)", 2900, 7000, 5600, 100)], "white", white)
@@ -154,6 +244,17 @@ def test():
     assert color(0, 100, 30).hex() == "7886040000641e84"
     assert color(360, 100, 30)[3:5] == bytes([0x68, 0x01])
     assert white(30, 5600)[:-1].hex() == "7887051e38320000"
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "sub/presets.json"
+        assert load_presets(path) == {}
+        save_presets({"desk": ["white", [30, 5600]]}, path)
+        assert load_presets(path) == {"desk": ["white", [30, 5600]]}
+        path.write_text('{"x": ["white", [1]]}')
+        try:
+            load_presets(path)
+            raise AssertionError("damaged file accepted")
+        except ValueError:
+            pass
     print("ok")
 
 

@@ -426,8 +426,8 @@ fn to_colour(hue: u16, sat: u16) -> Color32 {
 }
 
 /// Angle is hue, distance from the centre is saturation. Click, drag or use the arrow keys.
-fn colour_wheel(ui: &mut egui::Ui, [hue, sat, _]: &mut [u16; 3]) -> bool {
-    let (rect, response) = ui.allocate_exact_size(vec2(260.0, 260.0), Sense::click_and_drag());
+fn colour_wheel(ui: &mut egui::Ui, [hue, sat, _]: &mut [u16; 3], size: f32) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click_and_drag());
     let (centre, radius) = (rect.center(), rect.width() / 2.0 - 10.0);
     let before = (*hue, *sat);
 
@@ -675,7 +675,8 @@ impl App {
         self.store(changed);
     }
 
-    fn tabs(&mut self, ui: &mut egui::Ui) {
+    /// `height` is what the window can show, to size the wheel and the effect list.
+    fn tabs(&mut self, ui: &mut egui::Ui, height: f32) {
         ui.horizontal(|ui| {
             for (kind, title) in [(Kind::Colour, "Colour"), (Kind::White, "White"), (Kind::Effect, "Effects")] {
                 ui.selectable_value(&mut self.tab, kind, title);
@@ -694,7 +695,7 @@ impl App {
                 }
             }
             Kind::Effect => {
-                egui::ScrollArea::vertical().max_height(132.0).auto_shrink([false, true]).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height((height * 0.25).max(132.0)).auto_shrink([false, true]).show(ui, |ui| {
                     for (index, (title, _)) in EFFECTS.iter().enumerate() {
                         let number = index as u16 + 1;
                         if ui.selectable_label(self.effect == number, *title).clicked() {
@@ -717,7 +718,9 @@ impl App {
                 }
             }
             _ => {
-                ui.vertical_centered(|ui| changed |= colour_wheel(ui, &mut self.colour));
+                // leaves room under the wheel for the slider and buttons
+                let size = ui.available_width().min(height - 170.0).clamp(180.0, 600.0);
+                ui.vertical_centered(|ui| changed |= colour_wheel(ui, &mut self.colour, size));
                 changed |= slider(ui, "Brightness", &mut self.colour[2], 0, 100, |v| format!("{v}%"));
             }
         }
@@ -736,7 +739,7 @@ impl App {
         });
     }
 
-    fn saved(&mut self, ui: &mut egui::Ui) {
+    fn saved(&mut self, ui: &mut egui::Ui, scrolls: bool) {
         ui.heading("Presets");
         let label = ui.label("Name (an existing one is replaced)");
         ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(f32::INFINITY)).labelled_by(label.id);
@@ -758,7 +761,8 @@ impl App {
             }
         });
         ui.separator();
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        // below the controls the whole page scrolls instead
+        egui::ScrollArea::new([false, scrolls]).auto_shrink([false, !scrolls]).show(ui, |ui| {
             for label in self.presets.keys() {
                 let row = ui.selectable_label(self.selected.as_ref() == Some(label), label);
                 if row.clicked() {
@@ -807,8 +811,21 @@ impl eframe::App for App {
         egui::Panel::bottom("status").frame(margin(BG)).show(ui, |ui| {
             ui.weak(self.status.get());
         });
-        egui::Panel::right("presets").exact_size(230.0).resizable(false).frame(margin(BG)).show(ui, |ui| self.saved(ui));
-        egui::CentralPanel::default().frame(margin(CARD)).show(ui, |ui| self.tabs(ui));
+        // presets sit beside the controls when there is room, otherwise below them
+        let wide = ui.available_width() >= 520.0;
+        if wide {
+            egui::Panel::right("presets").exact_size(230.0).resizable(false).frame(margin(BG)).show(ui, |ui| self.saved(ui, true));
+        }
+        egui::CentralPanel::default().frame(margin(CARD)).show(ui, |ui| {
+            let height = ui.available_height();
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                self.tabs(ui, height);
+                if !wide {
+                    ui.separator();
+                    self.saved(ui, false);
+                }
+            });
+        });
     }
 
     fn on_exit(&mut self) {
@@ -860,7 +877,7 @@ fn open_window() -> eframe::Result {
         .with_app_id("neewer-light")
         .with_title("Neewer GL1C")
         .with_inner_size([540.0, 720.0])
-        .with_resizable(false);
+        .with_min_inner_size([360.0, 420.0]);
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native("neewer-light", options, Box::new(|cc| Ok(Box::new(App::new(cc.egui_ctx.clone())))))
 }

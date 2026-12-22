@@ -1,6 +1,6 @@
 # Local package: build and install with `makepkg -sif` from this folder.
 pkgname=neewer-light
-pkgver=2.4.0
+pkgver=2.5.0
 pkgrel=1
 pkgdesc="Control Neewer lights over Bluetooth LE"
 arch=('x86_64')

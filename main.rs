@@ -1,5 +1,5 @@
 //! Control a NEEWER-GL1C light over Bluetooth LE.
-use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}, process::ExitCode, sync::{Arc, Mutex, mpsc}, thread, time::Duration};
+use std::{cell::Cell, collections::BTreeMap, fs, io, path::{Path, PathBuf}, process::ExitCode, sync::{Arc, Mutex, mpsc}, thread, time::{Duration, SystemTime}};
 
 use bluer::{Adapter, AdapterEvent, Device, Uuid, gatt::{WriteOp, remote::{Characteristic, CharacteristicWriteRequest}}};
 use eframe::egui::{self, Color32, Key, Sense, Stroke, vec2};
@@ -152,17 +152,34 @@ fn preset_command(mode: &str, values: &[u16]) -> (Kind, Vec<u8>) {
     }
 }
 
-const USAGE: &str = "usage: neewer-light [on | off | preset NAME]";
+const USAGE: &str = "usage: neewer-light [on | off | toggle | brighter | dimmer | preset NAME | watch]";
 
-/// Command line words -> the command to send, and the preset it came from.
-fn parse_args(args: &[String], presets: &Presets) -> Result<((Kind, Vec<u8>), Option<(String, Vec<u16>)>), String> {
+type Entry = (String, Vec<u16>);
+
+/// Change the brightness of a setting by 10 points.
+fn step((mode, values): &mut Entry, up: bool) {
+    let index = match mode.as_str() {
+        "colour" => 2,
+        "white" => 0,
+        _ => 1 + controls(values[0]).position(|key| key == "bri").unwrap(), // every effect has it
+    };
+    values[index] = if up { (values[index] + 10).min(100) } else { values[index].saturating_sub(10) };
+}
+
+/// Command line words -> the command to send, and the settings it puts on the light.
+fn parse_args(args: &[String], presets: &Presets, last: &Presets, on: bool) -> Result<((Kind, Vec<u8>), Option<Entry>), String> {
+    let switch = |on| Ok(((Kind::Power, power(on)), None));
+    let show = |entry: Entry| Ok((preset_command(&entry.0, &entry.1), Some(entry)));
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["on"] => Ok(((Kind::Power, power(true)), None)),
-        ["off"] => Ok(((Kind::Power, power(false)), None)),
-        ["preset", name] => {
-            let (mode, values) = presets.get(name).ok_or_else(|| format!("No preset called {name:?}"))?;
-            Ok((preset_command(mode, values), Some((mode.clone(), values.clone()))))
+        ["on"] => switch(true),
+        ["off"] => switch(false),
+        ["toggle"] => switch(!on),
+        [word @ ("brighter" | "dimmer")] => {
+            let mut entry = last.get("last").cloned().unwrap_or_else(|| ("colour".into(), vec![0, 100, 30]));
+            step(&mut entry, word == "brighter");
+            show(entry)
         }
+        ["preset", name] => show(presets.get(name).ok_or_else(|| format!("No preset called {name:?}"))?.clone()),
         _ => Err(USAGE.into()),
     }
 }
@@ -170,6 +187,66 @@ fn parse_args(args: &[String], presets: &Presets) -> Result<((Kind, Vec<u8>), Op
 /// Where the last used settings are kept, in the same format as presets.
 fn last_path() -> PathBuf {
     presets_path().with_file_name("last.json")
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Whether the light was last switched on from this PC. Its own button is not seen.
+fn is_on() -> bool {
+    fs::read_to_string(presets_path().with_file_name("power")).is_ok_and(|text| text == "on")
+}
+
+fn save_power(on: bool) -> io::Result<()> {
+    let path = presets_path().with_file_name("power");
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    fs::write(path, if on { "on" } else { "off" })
+}
+
+fn switch(on: bool) -> Result<(), String> {
+    send_once((Kind::Power, power(on)))?;
+    save_power(on).map_err(|e| format!("Could not save the power state: {e}"))
+}
+
+/// Whether any of this user's processes has a camera open.
+// shortcut: polls every open file; watch the device with inotify if this ever shows up in CPU use
+fn camera_in_use() -> bool {
+    let Ok(processes) = fs::read_dir("/proc") else { return false };
+    processes
+        .flatten()
+        .filter_map(|process| fs::read_dir(process.path().join("fd")).ok())
+        .flat_map(|files| files.flatten())
+        .any(|file| fs::read_link(file.path()).is_ok_and(|to| to.to_string_lossy().starts_with("/dev/video")))
+}
+
+/// True when `active` flips: only after two readings agree, as apps open cameras briefly to list them.
+fn settled(active: &mut bool, previous: &mut bool, reading: bool) -> bool {
+    let flip = reading == *previous && reading != *active;
+    *previous = reading;
+    *active ^= flip;
+    flip
+}
+
+/// Light on while a camera is in use. A light that was already on is left on.
+fn watch() -> ! {
+    let (mut active, mut previous, mut ours) = (false, false, false);
+    loop {
+        thread::sleep(Duration::from_secs(2));
+        if !settled(&mut active, &mut previous, camera_in_use()) {
+            continue;
+        }
+        if active {
+            ours = !is_on();
+        } else if !ours {
+            continue;
+        }
+        if let Err(error) = switch(active) {
+            eprintln!("{error}");
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -395,6 +472,10 @@ struct App {
     selected: Option<String>,
     /// Preset whose Delete button has been pressed once.
     deleting: Option<String>,
+    /// Sent to the light but not yet written to the last-settings file.
+    unsaved: Cell<Option<Kind>>,
+    /// When that file last changed, to notice command line changes.
+    seen: Option<SystemTime>,
 }
 
 impl App {
@@ -447,21 +528,54 @@ impl App {
             name: String::new(),
             selected: None,
             deleting: None,
+            unsaved: Cell::new(None),
+            seen: None,
         };
-        // Show what was last used; nothing is sent until the user acts.
-        if let Ok(last) = load_presets(&last_path()) {
+        app.reload();
+        app
+    }
+
+    /// Show what was last used; nothing is sent to the light.
+    fn reload(&mut self) {
+        let path = last_path();
+        self.seen = modified(&path);
+        if let Ok(last) = load_presets(&path) {
             for key in ["colour", "white", "effect", "last"] {
                 if let Some((mode, values)) = last.get(key) {
-                    app.show(mode, values);
+                    self.show(mode, values);
                 }
             }
         }
-        app
+    }
+
+    fn save_last(&mut self) {
+        let Some(sent) = self.unsaved.take() else { return };
+        let mut last: Presets = [Kind::Colour, Kind::White, Kind::Effect]
+            .map(|kind| self.settings(kind))
+            .into_iter()
+            .map(|entry| (entry.0.clone(), entry))
+            .collect();
+        last.insert("last".into(), self.settings(sent));
+        let path = last_path();
+        if let Err(error) = save_presets(&last, &path) {
+            self.status.set(format!("Could not save the last settings: {error}"));
+        }
+        self.seen = modified(&path);
     }
 
     fn send(&self, kind: Kind, data: Vec<u8>) {
         if let Some(commands) = &self.commands {
             let _ = commands.send((kind, data));
+        }
+        if kind != Kind::Power {
+            self.unsaved.set(Some(kind));
+        }
+    }
+
+    fn power(&self, on: bool) {
+        self.send(Kind::Power, power(on));
+        if let Err(error) = save_power(on) {
+            self.status.set(format!("Could not save the power state: {error}"));
         }
     }
 
@@ -639,16 +753,26 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        // written once the mouse is let go, not on every step of a drag
+        if self.unsaved.get().is_some() {
+            if !ui.input(|i| i.pointer.any_down()) {
+                self.save_last();
+            }
+        } else if modified(&last_path()) != self.seen {
+            self.reload();
+        }
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+
         let margin = |fill| egui::Frame::new().fill(fill).inner_margin(12);
         egui::Panel::top("header").frame(margin(BG)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Neewer GL1C");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Off").clicked() {
-                        self.send(Kind::Power, power(false));
+                        self.power(false);
                     }
                     if ui.add(accent_button("On")).clicked() {
-                        self.send(Kind::Power, power(true));
+                        self.power(true);
                     }
                 });
             });
@@ -661,30 +785,28 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
-        let mut last: Presets = [Kind::Colour, Kind::White, Kind::Effect]
-            .map(|kind| self.settings(kind))
-            .into_iter()
-            .map(|entry| (entry.0.clone(), entry))
-            .collect();
-        last.insert("last".into(), self.settings(self.tab));
-        if let Err(error) = save_presets(&last, &last_path()) {
-            eprintln!("Could not save the last settings: {error}");
-        }
+        self.save_last();
         self.commands = None;
         let _ = self.closed.recv_timeout(Duration::from_secs(5));
     }
 }
 
 fn run_command(args: &[String]) -> Result<(), String> {
+    if args == ["watch"] {
+        watch();
+    }
     let presets = match args.first().map(String::as_str) {
         Some("preset") => load_presets(&presets_path()).map_err(|e| format!("Could not read presets: {e}"))?,
         _ => Presets::new(),
     };
-    let (command, used) = parse_args(args, &presets)?;
+    let mut last = load_presets(&last_path()).unwrap_or_default();
+    let (command, used) = parse_args(args, &presets, &last, is_on())?;
+    if command.0 == Kind::Power {
+        return switch(command.1 == power(true));
+    }
     send_once(command)?;
-    // so the window opens on what the light is showing
+    // an open window picks this up
     if let Some(entry) = used {
-        let mut last = load_presets(&last_path()).unwrap_or_default();
         last.insert(entry.0.clone(), entry.clone());
         last.insert("last".into(), entry);
         save_presets(&last, &last_path()).map_err(|e| format!("Could not save the last settings: {e}"))?;
@@ -762,13 +884,36 @@ mod tests {
     fn command_line() {
         let words = |text: &str| text.split(' ').map(String::from).collect::<Vec<_>>();
         let presets = Presets::from([("desk".into(), ("white".into(), vec![30, 5600]))]);
-        assert_eq!(parse_args(&words("on"), &presets).unwrap().0 .1, power(true));
-        assert_eq!(parse_args(&words("off"), &presets).unwrap().0 .1, power(false));
-        assert_eq!(parse_args(&words("preset desk"), &presets).unwrap().0 .1, white([30, 5600]));
+        let last = Presets::from([("last".into(), ("white".into(), vec![95, 5600]))]);
+        let data = |text: &str, on| parse_args(&words(text), &presets, &last, on).unwrap().0 .1;
+        assert_eq!(data("on", false), power(true));
+        assert_eq!(data("off", true), power(false));
+        assert_eq!(data("toggle", false), power(true));
+        assert_eq!(data("toggle", true), power(false));
+        assert_eq!(data("preset desk", false), white([30, 5600]));
+        assert_eq!(data("brighter", true), white([100, 5600]));
+        assert_eq!(data("dimmer", true), white([85, 5600]));
         for bad in ["preset", "preset nope", "on now", "--help"] {
-            assert!(parse_args(&words(bad), &presets).is_err(), "{bad}");
+            assert!(parse_args(&words(bad), &presets, &last, false).is_err(), "{bad}");
         }
         assert_eq!(preset_command("effect", &[1, 30, 56, 5]).1, effect(1, &BTreeMap::from([("bri", 30), ("temp", 56), ("speed", 5)])));
+    }
+
+    #[test]
+    fn brightness_steps() {
+        let mut colour = ("colour".to_string(), vec![0, 100, 5]);
+        step(&mut colour, false);
+        assert_eq!(colour.1, [0, 100, 0]);
+        let mut welding = ("effect".to_string(), vec![5, 10, 30, 56, 50, 5]); // "low" comes before "bri"
+        step(&mut welding, true);
+        assert_eq!(welding.1, [5, 10, 40, 56, 50, 5]);
+    }
+
+    #[test]
+    fn camera_needs_two_readings() {
+        let (mut active, mut previous) = (false, false);
+        let flips = [true, false, true, true, true, false, false].map(|r| settled(&mut active, &mut previous, r));
+        assert_eq!(flips, [false, false, false, true, false, false, true]);
     }
 
     #[test]

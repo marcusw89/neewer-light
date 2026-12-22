@@ -1,0 +1,9 @@
+[Unit]
+Description=Switch the Neewer light on while a camera is in use
+
+[Service]
+ExecStart=/usr/bin/neewer-light watch
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

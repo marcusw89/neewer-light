@@ -28,9 +28,19 @@ The window opens on the settings you last used.
 
     neewer-light on
     neewer-light off
+    neewer-light toggle     # goes by what this PC last did, not the light's own button
+    neewer-light brighter   # 10 points, also: dimmer
     neewer-light preset NAME   # quote a name that has spaces
 
 Bind these to keyboard shortcuts to control the light without the window.
+An open window follows along.
+
+## Light on with the webcam
+
+    systemctl --user enable --now neewer-light-watch     # stop: disable --now
+
+The light comes on a few seconds after a camera opens and goes off after it closes.
+A light you had already switched on stays on.
 
 Command format follows [NeewerLite](https://github.com/keefo/NeewerLite).
 

@@ -1,6 +1,6 @@
 # Local package: build and install with `makepkg -sif` from this folder.
 pkgname=neewer-light
-pkgver=2.3.0
+pkgver=2.3.1
 pkgrel=1
 pkgdesc="Control a NEEWER-GL1C light over Bluetooth LE"
 arch=('x86_64')

@@ -485,7 +485,6 @@ fn accent_button(text: &str) -> egui::Button<'_> {
 
 struct App {
     commands: Option<UnboundedSender<(Kind, Vec<u8>)>>,
-    closed: mpsc::Receiver<()>,
     status: Status,
     tab: Kind,
     colour: [u16; 3],
@@ -506,7 +505,8 @@ struct App {
 }
 
 impl App {
-    fn new(ctx: egui::Context) -> Self {
+    /// `done` is signalled once the light has been disconnected.
+    fn new(ctx: egui::Context, done: mpsc::Sender<()>) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = BG;
         visuals.selection.bg_fill = ACCENT;
@@ -518,7 +518,6 @@ impl App {
 
         let status = Status(Arc::new(Mutex::new("Starting...".into())), ctx);
         let (commands, receiver) = unbounded_channel();
-        let (done, closed) = mpsc::channel();
         let worker_status = status.clone();
         thread::spawn(move || {
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
@@ -542,7 +541,6 @@ impl App {
         }
         let mut app = App {
             commands: Some(commands),
-            closed,
             status,
             tab: Kind::Colour,
             colour: [0, 100, 30],
@@ -830,8 +828,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         self.save_last();
-        self.commands = None;
-        let _ = self.closed.recv_timeout(Duration::from_secs(5));
+        self.commands = None; // tells the worker to disconnect
     }
 }
 
@@ -879,7 +876,11 @@ fn open_window() -> eframe::Result {
         .with_inner_size([540.0, 720.0])
         .with_min_inner_size([360.0, 420.0]);
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native("neewer-light", options, Box::new(|cc| Ok(Box::new(App::new(cc.egui_ctx.clone())))))
+    let (done, closed) = mpsc::channel();
+    let result = eframe::run_native("neewer-light", options, Box::new(|cc| Ok(Box::new(App::new(cc.egui_ctx.clone(), done)))));
+    // the window is gone by now, so disconnecting does not hold it open
+    let _ = closed.recv_timeout(Duration::from_secs(5));
+    result
 }
 
 #[cfg(test)]

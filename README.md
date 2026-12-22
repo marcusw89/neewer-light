@@ -1,6 +1,6 @@
 # neewer-light
 
-Desktop control for a NEEWER-GL1C light over Bluetooth LE (Linux).
+Desktop control for Neewer lights over Bluetooth LE (Linux).
 
 ![The Neewer Light window: colour wheel, brightness and presets](screenshot.png)
 
@@ -24,7 +24,22 @@ Needs Rust (`rustup` or `rust`) and the `dbus` headers.
     cargo run --release
     cargo test          # self-check
 
-Close the Neewer phone app first: the light accepts one connection at a time.
+Close the Neewer phone app first: a light accepts one connection at a time.
+
+## Lights
+
+**Only the GL1C has been tried on real hardware.** Other models are handled from
+[NeewerLite](https://github.com/keefo/NeewerLite)'s model list and command formats,
+so treat them as untested, and please report what does or does not work.
+
+- The window lists every light it has found. Commands, from the window or the command
+  line, go to all the ticked ones. Press "Find lights" after switching another on.
+- The controls shown are what the ticked lights can do between them. A light that
+  cannot do something (colour on a white-only light, say) is left as it is.
+- Older lights with nine fixed scenes show those instead of the effects. If ticked
+  together with a light that has effects, they ignore the effects.
+- A model the app does not recognise gets power, brightness and temperature.
+- Neewer Home lights (names starting `NH-`) use another protocol and are not supported.
 
 Pick a colour on the wheel (click, drag or arrow keys), or use the White or Effects tab.
 

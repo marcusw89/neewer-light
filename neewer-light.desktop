@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Neewer Light
-Comment=Control the NEEWER-GL1C light
+Comment=Control Neewer lights
 Exec=neewer-light
 Icon=neewer-light
 Terminal=false

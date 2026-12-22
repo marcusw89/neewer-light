@@ -21,7 +21,7 @@ pub fn load_presets(path: &Path) -> io::Result<Presets> {
     for (mode, values) in presets.values_mut() {
         let expected = match mode.as_str() {
             "colour" => Some(3),
-            "white" => Some(2),
+            "white" | "scene" => Some(2),
             "effect" => values.first().filter(|n| (1..=17).contains(*n)).map(|n| 1 + controls(*n).count()),
             _ => None,
         };
@@ -30,7 +30,8 @@ pub fn load_presets(path: &Path) -> io::Result<Presets> {
         }
         let limits: Vec<(u16, u16)> = match mode.as_str() {
             "colour" => vec![(0, 360), (0, 100), (0, 100)],
-            "white" => vec![(0, 100), (2900, 7000)],
+            "white" => vec![(0, 100), (2500, 10000)],
+            "scene" => vec![(1, 9), (0, 100)],
             _ => [(1, 17)].into_iter().chain(controls(values[0]).map(|key| {
                 let c = CONTROLS.iter().find(|c| c.0 == key).unwrap();
                 (c.2, c.3)
@@ -44,15 +45,35 @@ pub fn load_presets(path: &Path) -> io::Result<Presets> {
 }
 
 pub fn save_presets(presets: &Presets, path: &Path) -> io::Result<()> {
+    write_whole(path, &serde_json::to_string_pretty(presets)?)
+}
+
+/// Never leaves a half-written file.
+fn write_whole(path: &Path, text: &str) -> io::Result<()> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
     let temp = path.with_extension("json.tmp");
-    fs::write(&temp, serde_json::to_string_pretty(presets)?)?;
-    fs::rename(temp, path) // never leaves a half-written file
+    fs::write(&temp, text)?;
+    fs::rename(temp, path)
 }
 
 pub type Entry = (String, Vec<u16>);
+
+/// Every light seen: {address: (advertised name, ticked)}. Commands go to the ticked ones.
+pub type Devices = BTreeMap<String, (String, bool)>;
+
+pub fn devices_path() -> PathBuf {
+    presets_path().with_file_name("devices.json")
+}
+
+pub fn load_devices() -> Devices {
+    fs::read_to_string(devices_path()).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+}
+
+pub fn save_devices(devices: &Devices) -> io::Result<()> {
+    write_whole(&devices_path(), &serde_json::to_string_pretty(devices)?)
+}
 
 /// Where the last used settings are kept, in the same format as presets.
 pub fn last_path() -> PathBuf {
@@ -103,7 +124,7 @@ mod tests {
         save_presets(&presets, &path).unwrap();
         assert_eq!(load_presets(&path).unwrap(), presets);
         fs::write(&path, r#"{"x":["white",[500,1]]}"#).unwrap();
-        assert_eq!(load_presets(&path).unwrap()["x"].1, [100, 2900]);
+        assert_eq!(load_presets(&path).unwrap()["x"].1, [100, 2500]);
         for bad in [r#"{"x":["white",[1]]}"#, r#"{"x":["effect",[99]]}"#, r#"{"x":["effect",[]]}"#, "{"] {
             fs::write(&path, bad).unwrap();
             assert!(load_presets(&path).is_err(), "{bad}");

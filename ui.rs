@@ -4,7 +4,7 @@ use std::{cell::Cell, collections::BTreeMap, path::PathBuf, sync::{Arc, Mutex, m
 use eframe::egui::{self, Color32, Key, Sense, Stroke, vec2};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
-use crate::{link::{Status, run_link}, protocol::*, store::*};
+use crate::{lights::{self, Action, Effects}, link::{Request, Status, run_link}, protocol::*, store::*};
 
 pub const BG: Color32 = Color32::from_rgb(0x16, 0x17, 0x1b);
 
@@ -90,7 +90,7 @@ pub fn accent_button(text: &str) -> egui::Button<'_> {
 }
 
 pub struct App {
-    commands: Option<UnboundedSender<(Kind, Vec<u8>)>>,
+    commands: Option<UnboundedSender<Request>>,
     status: Status,
     tab: Kind,
     colour: [u16; 3],
@@ -108,6 +108,38 @@ pub struct App {
     unsaved: Cell<Option<Kind>>,
     /// When that file last changed, to notice command line changes.
     seen: Option<SystemTime>,
+    devices: Devices,
+    devices_seen: Option<SystemTime>,
+    /// scene number and brightness, for lights with fixed scenes
+    scene: [u16; 2],
+}
+
+/// What the ticked lights can do between them.
+#[derive(Debug, PartialEq)]
+struct Abilities {
+    rgb: bool,
+    coolest: u16,
+    warmest: u16,
+    effects: bool,
+    /// only the fixed scenes of older lights
+    scenes: bool,
+}
+
+/// With no light known yet, everything the GL1C does.
+fn abilities(devices: &Devices) -> Abilities {
+    let models: Vec<_> = devices.values().filter(|d| d.1).map(|d| lights::model(&d.0)).collect();
+    if models.is_empty() {
+        return Abilities { rgb: true, coolest: 29, warmest: 70, effects: true, scenes: false };
+    }
+    let full = models.iter().any(|m| matches!(m.effects, Effects::Sub | Effects::Mac));
+    let scenes = !full && models.iter().any(|m| m.effects == Effects::Nine);
+    Abilities {
+        rgb: models.iter().any(|m| m.rgb),
+        coolest: models.iter().map(|m| m.coolest).min().unwrap_or(29),
+        warmest: models.iter().map(|m| m.warmest).max().unwrap_or(70),
+        effects: full || scenes,
+        scenes,
+    }
 }
 
 impl App {
@@ -128,8 +160,8 @@ impl App {
         thread::spawn(move || {
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(runtime) => runtime.block_on(async {
-                    if let (Some((device, ..)), _) = run_link(receiver, worker_status).await {
-                        let _ = device.disconnect().await; // closing anyway
+                    for light in run_link(receiver, worker_status).await.0 {
+                        light.close().await; // closing anyway
                     }
                 }),
                 Err(error) => worker_status.set(format!("Bluetooth is off: {error}")),
@@ -161,6 +193,9 @@ impl App {
             deleting: None,
             unsaved: Cell::new(None),
             seen: None,
+            devices: load_devices(),
+            devices_seen: modified(&devices_path()),
+            scene: [1, 30],
         };
         app.reload();
         app
@@ -171,7 +206,7 @@ impl App {
         let path = last_path();
         self.seen = modified(&path);
         if let Ok(last) = load_presets(&path) {
-            for key in ["colour", "white", "effect", "last"] {
+            for key in ["colour", "white", "effect", "scene", "last"] {
                 if let Some((mode, values)) = last.get(key) {
                     self.show(mode, values);
                 }
@@ -181,12 +216,12 @@ impl App {
 
     fn save_last(&mut self) {
         let Some(sent) = self.unsaved.take() else { return };
-        let mut last: Presets = [Kind::Colour, Kind::White, Kind::Effect]
-            .map(|kind| self.settings(kind))
+        let mut last: Presets = [(Kind::Colour, false), (Kind::White, false), (Kind::Effect, false), (Kind::Effect, true)]
+            .map(|(kind, scenes)| self.settings(kind, scenes))
             .into_iter()
             .map(|entry| (entry.0.clone(), entry))
             .collect();
-        last.insert("last".into(), self.settings(sent));
+        last.insert("last".into(), self.settings(sent, abilities(&self.devices).scenes));
         let path = last_path();
         if let Err(error) = save_presets(&last, &path) {
             self.status.set(format!("Could not save the last settings: {error}"));
@@ -194,17 +229,23 @@ impl App {
         self.seen = modified(&path);
     }
 
-    fn send(&self, kind: Kind, data: Vec<u8>) {
+    fn send(&self, action: Action) {
+        let kind = match action {
+            Action::Power(_) => None,
+            Action::Colour(_) => Some(Kind::Colour),
+            Action::White(_) => Some(Kind::White),
+            Action::Effect(_) | Action::Scene(_) => Some(Kind::Effect),
+        };
         if let Some(commands) = &self.commands {
-            let _ = commands.send((kind, data));
+            let _ = commands.send(Request::Send(action));
         }
-        if kind != Kind::Power {
-            self.unsaved.set(Some(kind));
+        if kind.is_some() {
+            self.unsaved.set(kind);
         }
     }
 
     fn power(&self, on: bool) {
-        self.send(Kind::Power, power(on));
+        self.send(Action::Power(on));
         if let Err(error) = save_power(on) {
             self.status.set(format!("Could not save the power state: {error}"));
         }
@@ -212,19 +253,17 @@ impl App {
 
     /// Send what the given tab currently shows.
     fn apply(&self, kind: Kind) {
-        let data = match kind {
-            Kind::Colour => color(self.colour),
-            Kind::White => white(self.white),
-            Kind::Effect => effect(self.effect, &self.fx),
-            Kind::Power => return,
-        };
-        self.send(kind, data);
+        if kind != Kind::Power {
+            let (mode, values) = self.settings(kind, abilities(&self.devices).scenes);
+            self.send(Action::from_entry(&mode, &values));
+        }
     }
 
     /// A tab's settings in preset form.
-    fn settings(&self, kind: Kind) -> (String, Vec<u16>) {
+    fn settings(&self, kind: Kind, scenes: bool) -> (String, Vec<u16>) {
         let (mode, values) = match kind {
             Kind::White => ("white", self.white.to_vec()),
+            Kind::Effect if scenes => ("scene", self.scene.to_vec()),
             Kind::Effect => {
                 let values = [self.effect].into_iter().chain(controls(self.effect).map(|key| self.fx[key]));
                 ("effect", values.collect())
@@ -245,6 +284,10 @@ impl App {
                 self.white = [values[0], values[1]];
                 Kind::White
             }
+            "scene" => {
+                self.scene = [values[0], values[1]];
+                Kind::Effect
+            }
             _ => {
                 self.effect = values[0];
                 self.fx.extend(controls(values[0]).zip(values[1..].iter().copied()));
@@ -256,7 +299,8 @@ impl App {
     fn use_preset(&mut self, label: &str) {
         let Some((mode, values)) = self.presets.get(label).cloned() else { return };
         self.show(&mode, &values);
-        self.apply(self.tab);
+        // the preset's own values, even where the ticked lights would show another list
+        self.send(Action::from_entry(&mode, &values));
     }
 
     fn store(&mut self, changed: Presets) {
@@ -275,15 +319,22 @@ impl App {
             return self.status.set("Type a preset name first");
         }
         let mut changed = self.presets.clone();
-        changed.insert(label, self.settings(self.tab));
+        changed.insert(label, self.settings(self.tab, abilities(&self.devices).scenes));
         self.store(changed);
     }
 
     /// `height` is what the window can show, to size the wheel and the effect list.
     fn tabs(&mut self, ui: &mut egui::Ui, height: f32) {
+        self.lights(ui);
+        let can = abilities(&self.devices);
+        if (self.tab == Kind::Colour && !can.rgb) || (self.tab == Kind::Effect && !can.effects) {
+            self.tab = Kind::White;
+        }
         ui.horizontal(|ui| {
-            for (kind, title) in [(Kind::Colour, "Colour"), (Kind::White, "White"), (Kind::Effect, "Effects")] {
-                ui.selectable_value(&mut self.tab, kind, title);
+            for (kind, title, shown) in [(Kind::Colour, "Colour", can.rgb), (Kind::White, "White", true), (Kind::Effect, "Effects", can.effects)] {
+                if shown {
+                    ui.selectable_value(&mut self.tab, kind, title);
+                }
             }
         });
         ui.separator();
@@ -293,10 +344,20 @@ impl App {
                 let [bri, kelvin] = &mut self.white;
                 changed |= slider(ui, "Brightness", bri, 0, 100, |v| format!("{v}%"));
                 let mut hundreds = *kelvin / 100;
-                if slider(ui, "Temperature", &mut hundreds, 29, 70, |v| format!("{v}00 K")) {
+                if slider(ui, "Temperature", &mut hundreds, can.coolest, can.warmest, |v| format!("{v}00 K")) {
                     *kelvin = hundreds * 100;
                     changed = true;
                 }
+            }
+            Kind::Effect if can.scenes => {
+                for (index, title) in SCENES.iter().enumerate() {
+                    let number = index as u16 + 1;
+                    if ui.selectable_label(self.scene[0] == number, *title).clicked() {
+                        self.scene[0] = number;
+                        changed = true;
+                    }
+                }
+                changed |= slider(ui, "Brightness", &mut self.scene[1], 0, 100, |v| format!("{v}%"));
             }
             Kind::Effect => {
                 egui::ScrollArea::vertical().max_height((height * 0.25).max(132.0)).auto_shrink([false, true]).show(ui, |ui| {
@@ -341,6 +402,35 @@ impl App {
                 self.save();
             }
         });
+    }
+
+    /// A tick box for each light seen; commands go to the ticked ones.
+    fn lights(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            let names: Vec<String> = self.devices.values().map(|d| lights::model_name(&d.0).to_owned()).collect();
+            for ((address, (_, on)), name) in self.devices.iter_mut().zip(&names) {
+                // two of one model are told apart by the end of their address
+                let twin = names.iter().filter(|n| *n == name).count() > 1;
+                let label = if twin { format!("{name} {}", &address[address.len().saturating_sub(5)..]) } else { name.clone() };
+                changed |= ui.checkbox(on, label).changed();
+            }
+            if ui.button("Find lights").clicked() {
+                if let Some(commands) = &self.commands {
+                    let _ = commands.send(Request::Sync);
+                }
+            }
+        });
+        if changed {
+            if let Err(error) = save_devices(&self.devices) {
+                self.status.set(format!("Could not save the list of lights: {error}"));
+            }
+            self.devices_seen = modified(&devices_path());
+            if let Some(commands) = &self.commands {
+                let _ = commands.send(Request::Sync);
+            }
+        }
+        ui.separator();
     }
 
     fn saved(&mut self, ui: &mut egui::Ui, scrolls: bool) {
@@ -396,12 +486,16 @@ impl eframe::App for App {
         } else if modified(&last_path()) != self.seen {
             self.reload();
         }
+        if modified(&devices_path()) != self.devices_seen {
+            self.devices_seen = modified(&devices_path());
+            self.devices = load_devices();
+        }
         ui.ctx().request_repaint_after(Duration::from_secs(1));
 
         let margin = |fill| egui::Frame::new().fill(fill).inner_margin(12);
         egui::Panel::top("header").frame(margin(BG)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("Neewer GL1C");
+                ui.heading("Neewer Light");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Off").clicked() {
                         self.power(false);
@@ -441,7 +535,7 @@ impl eframe::App for App {
 pub fn open_window() -> eframe::Result {
     let viewport = egui::ViewportBuilder::default()
         .with_app_id("neewer-light")
-        .with_title("Neewer GL1C")
+        .with_title("Neewer Light")
         .with_inner_size([540.0, 720.0])
         .with_min_inner_size([360.0, 420.0]);
     let options = eframe::NativeOptions { viewport, ..Default::default() };
@@ -455,6 +549,16 @@ pub fn open_window() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controls_follow_the_ticked_lights() {
+        let devices = |list: &[(&str, bool)]| -> Devices { list.iter().enumerate().map(|(i, d)| (i.to_string(), (d.0.to_string(), d.1))).collect() };
+        assert_eq!(abilities(&Devices::new()), abilities(&devices(&[("NEEWER-GL1C", true)])));
+        let white_only = abilities(&devices(&[("NEEWER-SNL530", true), ("NEEWER-GL1C", false)]));
+        assert_eq!(white_only, Abilities { rgb: false, coolest: 32, warmest: 56, effects: false, scenes: false });
+        assert!(abilities(&devices(&[("NEEWER-RGB660 PRO", true)])).scenes);
+        assert!(!abilities(&devices(&[("NEEWER-RGB660 PRO", true), ("NEEWER-GL1C", true)])).scenes);
+    }
 
     #[test]
     fn wheel() {

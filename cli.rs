@@ -3,7 +3,7 @@ use std::{fs, time::Duration};
 
 use tokio::signal::unix::{SignalKind, signal};
 
-use crate::{link::{send_once, switch}, protocol::*, store::*};
+use crate::{lights::Action, link::{send_once, switch}, protocol::controls, store::*};
 
 pub const USAGE: &str = "usage: neewer-light [on | off | toggle | brighter | dimmer | preset NAME | watch]";
 
@@ -12,15 +12,16 @@ pub fn step((mode, values): &mut Entry, up: bool) {
     let index = match mode.as_str() {
         "colour" => 2,
         "white" => 0,
+        "scene" => 1,
         _ => 1 + controls(values[0]).position(|key| key == "bri").unwrap(), // every effect has it
     };
     values[index] = if up { (values[index] + 10).min(100) } else { values[index].saturating_sub(10) };
 }
 
 /// Command line words -> the command to send, and the settings it puts on the light.
-pub fn parse_args(args: &[String], presets: &Presets, last: &Presets, on: bool) -> Result<((Kind, Vec<u8>), Option<Entry>), String> {
-    let switch = |on| Ok(((Kind::Power, power(on)), None));
-    let show = |entry: Entry| Ok((preset_command(&entry.0, &entry.1), Some(entry)));
+pub fn parse_args(args: &[String], presets: &Presets, last: &Presets, on: bool) -> Result<(Action, Option<Entry>), String> {
+    let switch = |on| Ok((Action::Power(on), None));
+    let show = |entry: Entry| Ok((Action::from_entry(&entry.0, &entry.1), Some(entry)));
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["on"] => switch(true),
         ["off"] => switch(false),
@@ -96,11 +97,11 @@ pub fn run_command(args: &[String]) -> Result<(), String> {
         _ => Presets::new(),
     };
     let mut last = load_presets(&last_path()).unwrap_or_default();
-    let (command, used) = parse_args(args, &presets, &last, is_on())?;
-    if command.0 == Kind::Power {
-        return switch(command.1 == power(true));
+    let (action, used) = parse_args(args, &presets, &last, is_on())?;
+    if let Action::Power(on) = action {
+        return switch(on);
     }
-    send_once(command)?;
+    send_once(action)?;
     // an open window picks this up
     if let Some(entry) = used {
         last.insert(entry.0.clone(), entry.clone());
@@ -112,8 +113,6 @@ pub fn run_command(args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
 
     #[test]
@@ -121,18 +120,17 @@ mod tests {
         let words = |text: &str| text.split(' ').map(String::from).collect::<Vec<_>>();
         let presets = Presets::from([("desk".into(), ("white".into(), vec![30, 5600]))]);
         let last = Presets::from([("last".into(), ("white".into(), vec![95, 5600]))]);
-        let data = |text: &str, on| parse_args(&words(text), &presets, &last, on).unwrap().0 .1;
-        assert_eq!(data("on", false), power(true));
-        assert_eq!(data("off", true), power(false));
-        assert_eq!(data("toggle", false), power(true));
-        assert_eq!(data("toggle", true), power(false));
-        assert_eq!(data("preset desk", false), white([30, 5600]));
-        assert_eq!(data("brighter", true), white([100, 5600]));
-        assert_eq!(data("dimmer", true), white([85, 5600]));
+        let data = |text: &str, on| parse_args(&words(text), &presets, &last, on).unwrap().0;
+        assert_eq!(data("on", false), Action::Power(true));
+        assert_eq!(data("off", true), Action::Power(false));
+        assert_eq!(data("toggle", false), Action::Power(true));
+        assert_eq!(data("toggle", true), Action::Power(false));
+        assert_eq!(data("preset desk", false), Action::White([30, 5600]));
+        assert_eq!(data("brighter", true), Action::White([100, 5600]));
+        assert_eq!(data("dimmer", true), Action::White([85, 5600]));
         for bad in ["preset", "preset nope", "on now", "--help"] {
             assert!(parse_args(&words(bad), &presets, &last, false).is_err(), "{bad}");
         }
-        assert_eq!(preset_command("effect", &[1, 30, 56, 5]).1, effect(1, &BTreeMap::from([("bri", 30), ("temp", 56), ("speed", 5)])));
     }
 
     #[test]

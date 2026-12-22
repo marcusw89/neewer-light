@@ -2096,7 +2096,7 @@ dependencies = [
 
 [[package]]
 name = "neewer-light"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "bluer",
  "eframe",
@@ -3467,6 +3467,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-link 0.101.0",

@@ -1,6 +1,6 @@
 [package]
 name = "neewer-light"
-version = "2.2.0"
+version = "2.2.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
@@ -14,4 +14,4 @@ bluer = { version = "0.17", features = ["bluetoothd"] }
 eframe = "0.38"
 futures = "0.3"
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "sync", "time"] }
+tokio = { version = "1", features = ["rt", "signal", "sync", "time"] }

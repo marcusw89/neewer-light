@@ -4,6 +4,7 @@ use std::{cell::Cell, collections::BTreeMap, fs, io, path::{Path, PathBuf}, proc
 use bluer::{Adapter, AdapterEvent, Device, Uuid, gatt::{WriteOp, remote::{Characteristic, CharacteristicWriteRequest}}};
 use eframe::egui::{self, Color32, Key, Sense, Stroke, vec2};
 use futures::StreamExt;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 const NAME: &str = "NEEWER-GL1C";
@@ -211,6 +212,20 @@ fn switch(on: bool) -> Result<(), String> {
     save_power(on).map_err(|e| format!("Could not save the power state: {e}"))
 }
 
+/// Held while a command runs, so quick key presses take turns. Freed when dropped or on exit.
+fn lock() -> Result<fs::File, String> {
+    let path = presets_path().with_file_name("lock");
+    let open = || {
+        if let Some(folder) = path.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        let file = fs::File::create(&path)?;
+        file.lock()?;
+        Ok(file)
+    };
+    open().map_err(|e: io::Error| format!("Could not lock {}: {e}", path.display()))
+}
+
 /// Whether any of this user's processes has a camera open.
 // shortcut: polls every open file; watch the device with inotify if this ever shows up in CPU use
 fn camera_in_use() -> bool {
@@ -231,19 +246,31 @@ fn settled(active: &mut bool, previous: &mut bool, reading: bool) -> bool {
 }
 
 /// Light on while a camera is in use. A light that was already on is left on.
-fn watch() -> ! {
+/// When stopped (logout, `systemctl stop`), switches off a light it switched on.
+fn watch() -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let mut stop = {
+        let _context = runtime.enter();
+        signal(SignalKind::terminate()).map_err(|e| e.to_string())?
+    };
     let (mut active, mut previous, mut ours) = (false, false, false);
     loop {
-        thread::sleep(Duration::from_secs(2));
+        let stopped = runtime.block_on(async { tokio::time::timeout(Duration::from_secs(2), stop.recv()).await.is_ok() });
+        if stopped {
+            return if active && ours { lock().and_then(|_lock| switch(false)) } else { Ok(()) };
+        }
         if !settled(&mut active, &mut previous, camera_in_use()) {
             continue;
         }
-        if active {
-            ours = !is_on();
-        } else if !ours {
-            continue;
-        }
-        if let Err(error) = switch(active) {
+        let result = lock().and_then(|_lock| {
+            if active {
+                ours = !is_on();
+            } else if !ours {
+                return Ok(());
+            }
+            switch(active)
+        });
+        if let Err(error) = result {
             eprintln!("{error}");
         }
     }
@@ -793,8 +820,10 @@ impl eframe::App for App {
 
 fn run_command(args: &[String]) -> Result<(), String> {
     if args == ["watch"] {
-        watch();
+        return watch();
     }
+    // before reading the settings, so each step starts from the one before
+    let _lock = lock()?;
     let presets = match args.first().map(String::as_str) {
         Some("preset") => load_presets(&presets_path()).map_err(|e| format!("Could not read presets: {e}"))?,
         _ => Presets::new(),

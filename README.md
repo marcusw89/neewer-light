@@ -22,6 +22,15 @@ Pick a colour on the wheel (click, drag or arrow keys), or use the White or Effe
 
 To save a preset, type a name and press "Save as preset" on any tab.
 Presets are stored in `~/.config/neewer-light/presets.json`.
+The window opens on the settings you last used.
+
+## Command line
+
+    neewer-light on
+    neewer-light off
+    neewer-light preset NAME   # quote a name that has spaces
+
+Bind these to keyboard shortcuts to control the light without the window.
 
 Command format follows [NeewerLite](https://github.com/keefo/NeewerLite).
 

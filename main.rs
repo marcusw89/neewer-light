@@ -1,5 +1,5 @@
 //! Control a NEEWER-GL1C light over Bluetooth LE.
-use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}, sync::{Arc, Mutex, mpsc}, thread, time::Duration};
+use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}, process::ExitCode, sync::{Arc, Mutex, mpsc}, thread, time::Duration};
 
 use bluer::{Adapter, AdapterEvent, Device, Uuid, gatt::{WriteOp, remote::{Characteristic, CharacteristicWriteRequest}}};
 use eframe::egui::{self, Color32, Key, Sense, Stroke, vec2};
@@ -105,8 +105,8 @@ fn load_presets(path: &Path) -> io::Result<Presets> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Presets::new()),
         Err(error) => return Err(error),
     };
-    let presets: Presets = serde_json::from_str(&text)?;
-    for (mode, values) in presets.values() {
+    let mut presets: Presets = serde_json::from_str(&text)?;
+    for (mode, values) in presets.values_mut() {
         let expected = match mode.as_str() {
             "colour" => Some(3),
             "white" => Some(2),
@@ -115,6 +115,17 @@ fn load_presets(path: &Path) -> io::Result<Presets> {
         };
         if expected != Some(values.len()) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad preset values: {mode} {values:?}")));
+        }
+        let limits: Vec<(u16, u16)> = match mode.as_str() {
+            "colour" => vec![(0, 360), (0, 100), (0, 100)],
+            "white" => vec![(0, 100), (2900, 7000)],
+            _ => [(1, 17)].into_iter().chain(controls(values[0]).map(|key| {
+                let c = CONTROLS.iter().find(|c| c.0 == key).unwrap();
+                (c.2, c.3)
+            })).collect(),
+        };
+        for (value, (low, high)) in values.iter_mut().zip(limits) {
+            *value = (*value).clamp(low, high);
         }
     }
     Ok(presets)
@@ -127,6 +138,38 @@ fn save_presets(presets: &Presets, path: &Path) -> io::Result<()> {
     let temp = path.with_extension("json.tmp");
     fs::write(&temp, serde_json::to_string_pretty(presets)?)?;
     fs::rename(temp, path) // never leaves a half-written file
+}
+
+/// The command that shows a preset. Takes values as `load_presets` returns them.
+fn preset_command(mode: &str, values: &[u16]) -> (Kind, Vec<u8>) {
+    match mode {
+        "colour" => (Kind::Colour, color([values[0], values[1], values[2]])),
+        "white" => (Kind::White, white([values[0], values[1]])),
+        _ => {
+            let fx = controls(values[0]).zip(values[1..].iter().copied()).collect();
+            (Kind::Effect, effect(values[0], &fx))
+        }
+    }
+}
+
+const USAGE: &str = "usage: neewer-light [on | off | preset NAME]";
+
+/// Command line words -> the command to send, and the preset it came from.
+fn parse_args(args: &[String], presets: &Presets) -> Result<((Kind, Vec<u8>), Option<(String, Vec<u16>)>), String> {
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["on"] => Ok(((Kind::Power, power(true)), None)),
+        ["off"] => Ok(((Kind::Power, power(false)), None)),
+        ["preset", name] => {
+            let (mode, values) = presets.get(name).ok_or_else(|| format!("No preset called {name:?}"))?;
+            Ok((preset_command(mode, values), Some((mode.clone(), values.clone()))))
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+/// Where the last used settings are kept, in the same format as presets.
+fn last_path() -> PathBuf {
+    presets_path().with_file_name("last.json")
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -170,19 +213,23 @@ async fn find_light(adapter: &Adapter) -> bluer::Result<Option<Device>> {
     tokio::time::timeout(Duration::from_secs(10), search).await.unwrap_or(Ok(None))
 }
 
-async fn connect(status: &Status) -> Result<(Device, Characteristic), String> {
+/// The light, its control channel, and whether this process opened the connection.
+type Link = (Device, Characteristic, bool);
+
+async fn connect(status: &Status) -> Result<Link, String> {
     let text = |error: bluer::Error| error.to_string();
     status.set("Searching for light...");
     let adapter = bluer::Session::new().await.map_err(text)?.default_adapter().await.map_err(text)?;
     let device = find_light(&adapter).await.map_err(text)?.ok_or("Light not found. Is it on, with its phone app closed?")?;
-    if !device.is_connected().await.map_err(text)? {
+    let opened = !device.is_connected().await.map_err(text)?;
+    if opened {
         device.connect().await.map_err(text)?;
     }
     for service in device.services().await.map_err(text)? {
         for characteristic in service.characteristics().await.map_err(text)? {
             if characteristic.uuid().await.map_err(text)? == WRITE_UUID {
                 status.set("Connected");
-                return Ok((device, characteristic));
+                return Ok((device, characteristic, opened));
             }
         }
     }
@@ -195,42 +242,64 @@ fn queue(pending: &mut Vec<(Kind, Vec<u8>)>, command: (Kind, Vec<u8>)) {
     pending.push(command);
 }
 
-/// Bluetooth worker. Ends, disconnecting, when the sender is dropped.
-async fn run_link(mut commands: UnboundedReceiver<(Kind, Vec<u8>)>, status: Status) {
-    let mut link: Option<(Device, Characteristic)> = None;
+/// Bluetooth worker. Ends when the sender is dropped, returning the connection
+/// for the caller to close, and whether the last commands got through.
+async fn run_link(mut commands: UnboundedReceiver<(Kind, Vec<u8>)>, status: Status) -> (Option<Link>, Result<(), String>) {
+    let mut link: Option<Link> = None;
     let mut pending = Vec::new();
+    let mut retried = false;
     let request = CharacteristicWriteRequest { op_type: WriteOp::Command, ..Default::default() };
     loop {
         let result: Result<(), String> = async {
-            if !match &link { Some((device, _)) => device.is_connected().await.unwrap_or(false), None => false } {
+            if !match &link { Some((device, ..)) => device.is_connected().await.unwrap_or(false), None => false } {
                 link = Some(connect(&status).await?);
             }
             loop {
                 while let Ok(command) = commands.try_recv() {
                     queue(&mut pending, command);
                 }
-                if pending.is_empty() {
-                    return Ok(());
-                }
-                let (_, data) = pending.remove(0);
-                let (_, characteristic) = link.as_ref().unwrap();
-                characteristic.write_ext(&data, &request).await.map_err(|e| e.to_string())?;
+                let Some((_, data)) = pending.first() else { return Ok(()) };
+                let (_, characteristic, _) = link.as_ref().unwrap();
+                characteristic.write_ext(data, &request).await.map_err(|e| e.to_string())?;
+                pending.remove(0); // only once sent, so a retry still has it
                 tokio::time::sleep(Duration::from_millis(50)).await; // the light drops commands sent faster than this
             }
         }
         .await;
-        if let Err(error) = result {
-            pending.clear();
-            link = None;
-            while commands.try_recv().is_ok() {}
-            status.set(format!("{error} (move a control to retry)"));
+        match &result {
+            Ok(()) => retried = false,
+            Err(_) if !retried => {
+                retried = true;
+                link = None;
+                continue;
+            }
+            Err(error) => {
+                retried = false;
+                pending.clear();
+                link = None;
+                while commands.try_recv().is_ok() {}
+                status.set(format!("{error} (move a control to retry)"));
+            }
         }
-        let Some(command) = commands.recv().await else { break };
+        let Some(command) = commands.recv().await else { return (link, result) };
         queue(&mut pending, command);
     }
-    if let Some((device, _)) = link {
-        let _ = device.disconnect().await; // closing anyway
-    }
+}
+
+/// Send one command without opening a window.
+fn send_once(command: (Kind, Vec<u8>)) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    runtime.block_on(async {
+        let (sender, receiver) = unbounded_channel();
+        let _ = sender.send(command); // the receiver is right here
+        drop(sender);
+        let (link, result) = run_link(receiver, Status(Default::default(), Default::default())).await;
+        // leave a connection that an open window is using
+        if let Some((device, _, true)) = link {
+            let _ = device.disconnect().await;
+        }
+        result
+    })
 }
 
 /// Point relative to the wheel centre -> (hue, saturation).
@@ -324,6 +393,8 @@ struct App {
     broken: Option<String>,
     name: String,
     selected: Option<String>,
+    /// Preset whose Delete button has been pressed once.
+    deleting: Option<String>,
 }
 
 impl App {
@@ -343,7 +414,11 @@ impl App {
         let worker_status = status.clone();
         thread::spawn(move || {
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(runtime) => runtime.block_on(run_link(receiver, worker_status)),
+                Ok(runtime) => runtime.block_on(async {
+                    if let (Some((device, ..)), _) = run_link(receiver, worker_status).await {
+                        let _ = device.disconnect().await; // closing anyway
+                    }
+                }),
                 Err(error) => worker_status.set(format!("Bluetooth is off: {error}")),
             }
             let _ = done.send(());
@@ -357,7 +432,7 @@ impl App {
         if let Some(message) = &broken {
             status.set(message.clone());
         }
-        App {
+        let mut app = App {
             commands: Some(commands),
             closed,
             status,
@@ -371,7 +446,17 @@ impl App {
             broken,
             name: String::new(),
             selected: None,
+            deleting: None,
+        };
+        // Show what was last used; nothing is sent until the user acts.
+        if let Ok(last) = load_presets(&last_path()) {
+            for key in ["colour", "white", "effect", "last"] {
+                if let Some((mode, values)) = last.get(key) {
+                    app.show(mode, values);
+                }
+            }
         }
+        app
     }
 
     fn send(&self, kind: Kind, data: Vec<u8>) {
@@ -391,8 +476,9 @@ impl App {
         self.send(kind, data);
     }
 
-    fn current(&self) -> (String, Vec<u16>) {
-        let (mode, values) = match self.tab {
+    /// A tab's settings in preset form.
+    fn settings(&self, kind: Kind) -> (String, Vec<u16>) {
+        let (mode, values) = match kind {
             Kind::White => ("white", self.white.to_vec()),
             Kind::Effect => {
                 let values = [self.effect].into_iter().chain(controls(self.effect).map(|key| self.fx[key]));
@@ -403,26 +489,28 @@ impl App {
         (mode.into(), values)
     }
 
-    fn use_preset(&mut self, label: &str) {
-        let Some((mode, values)) = self.presets.get(label).cloned() else { return };
-        self.tab = match mode.as_str() {
+    /// Put preset values on their tab and switch to it.
+    fn show(&mut self, mode: &str, values: &[u16]) {
+        self.tab = match mode {
             "colour" => {
-                self.colour = [values[0].min(360), values[1].min(100), values[2].min(100)];
+                self.colour = [values[0], values[1], values[2]];
                 Kind::Colour
             }
             "white" => {
-                self.white = [values[0].min(100), values[1].clamp(2900, 7000)];
+                self.white = [values[0], values[1]];
                 Kind::White
             }
             _ => {
                 self.effect = values[0];
-                for (key, value) in controls(values[0]).zip(&values[1..]) {
-                    let range = CONTROLS.iter().find(|c| c.0 == key).unwrap();
-                    self.fx.insert(key, (*value).clamp(range.2, range.3));
-                }
+                self.fx.extend(controls(values[0]).zip(values[1..].iter().copied()));
                 Kind::Effect
             }
         };
+    }
+
+    fn use_preset(&mut self, label: &str) {
+        let Some((mode, values)) = self.presets.get(label).cloned() else { return };
+        self.show(&mode, &values);
         self.apply(self.tab);
     }
 
@@ -442,7 +530,7 @@ impl App {
             return self.status.set("Type a preset name first");
         }
         let mut changed = self.presets.clone();
-        changed.insert(label, self.current());
+        changed.insert(label, self.settings(self.tab));
         self.store(changed);
     }
 
@@ -516,8 +604,12 @@ impl App {
             if ui.button("Apply").clicked() {
                 wanted = self.selected.clone();
             }
-            if ui.button("Delete").clicked() {
-                if let Some(label) = self.selected.take() {
+            let confirming = self.selected.is_some() && self.deleting == self.selected;
+            if ui.button(if confirming { "Confirm delete" } else { "Delete" }).clicked() {
+                if !confirming {
+                    self.deleting = self.selected.clone();
+                } else if let Some(label) = self.selected.take() {
+                    self.deleting = None;
                     let mut changed = self.presets.clone();
                     changed.remove(&label);
                     self.store(changed);
@@ -530,6 +622,7 @@ impl App {
                 let row = ui.selectable_label(self.selected.as_ref() == Some(label), label);
                 if row.clicked() {
                     self.selected = Some(label.clone());
+                    self.deleting = None;
                     self.name = label.clone();
                 }
                 // double-click, or Enter on the focused row
@@ -568,12 +661,50 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        let mut last: Presets = [Kind::Colour, Kind::White, Kind::Effect]
+            .map(|kind| self.settings(kind))
+            .into_iter()
+            .map(|entry| (entry.0.clone(), entry))
+            .collect();
+        last.insert("last".into(), self.settings(self.tab));
+        if let Err(error) = save_presets(&last, &last_path()) {
+            eprintln!("Could not save the last settings: {error}");
+        }
         self.commands = None;
         let _ = self.closed.recv_timeout(Duration::from_secs(5));
     }
 }
 
-fn main() -> eframe::Result {
+fn run_command(args: &[String]) -> Result<(), String> {
+    let presets = match args.first().map(String::as_str) {
+        Some("preset") => load_presets(&presets_path()).map_err(|e| format!("Could not read presets: {e}"))?,
+        _ => Presets::new(),
+    };
+    let (command, used) = parse_args(args, &presets)?;
+    send_once(command)?;
+    // so the window opens on what the light is showing
+    if let Some(entry) = used {
+        let mut last = load_presets(&last_path()).unwrap_or_default();
+        last.insert(entry.0.clone(), entry.clone());
+        last.insert("last".into(), entry);
+        save_presets(&last, &last_path()).map_err(|e| format!("Could not save the last settings: {e}"))?;
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    let result = if args.is_empty() { open_window().map_err(|e| e.to_string()) } else { run_command(&args) };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn open_window() -> eframe::Result {
     let viewport = egui::ViewportBuilder::default()
         .with_app_id("neewer-light")
         .with_title("Neewer GL1C")
@@ -628,6 +759,19 @@ mod tests {
     }
 
     #[test]
+    fn command_line() {
+        let words = |text: &str| text.split(' ').map(String::from).collect::<Vec<_>>();
+        let presets = Presets::from([("desk".into(), ("white".into(), vec![30, 5600]))]);
+        assert_eq!(parse_args(&words("on"), &presets).unwrap().0 .1, power(true));
+        assert_eq!(parse_args(&words("off"), &presets).unwrap().0 .1, power(false));
+        assert_eq!(parse_args(&words("preset desk"), &presets).unwrap().0 .1, white([30, 5600]));
+        for bad in ["preset", "preset nope", "on now", "--help"] {
+            assert!(parse_args(&words(bad), &presets).is_err(), "{bad}");
+        }
+        assert_eq!(preset_command("effect", &[1, 30, 56, 5]).1, effect(1, &BTreeMap::from([("bri", 30), ("temp", 56), ("speed", 5)])));
+    }
+
+    #[test]
     fn presets_round_trip_and_reject_damage() {
         let folder = std::env::temp_dir().join(format!("neewer-test-{}", std::process::id()));
         let path = folder.join("sub/presets.json");
@@ -635,6 +779,8 @@ mod tests {
         let presets = Presets::from([("desk".into(), ("white".into(), vec![30, 5600]))]);
         save_presets(&presets, &path).unwrap();
         assert_eq!(load_presets(&path).unwrap(), presets);
+        fs::write(&path, r#"{"x":["white",[500,1]]}"#).unwrap();
+        assert_eq!(load_presets(&path).unwrap()["x"].1, [100, 2900]);
         for bad in [r#"{"x":["white",[1]]}"#, r#"{"x":["effect",[99]]}"#, r#"{"x":["effect",[]]}"#, "{"] {
             fs::write(&path, bad).unwrap();
             assert!(load_presets(&path).is_err(), "{bad}");

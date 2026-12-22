@@ -2,7 +2,15 @@
 
 Desktop control for a NEEWER-GL1C light over Bluetooth LE (Linux).
 
+![The Neewer Light window: colour wheel, brightness and presets](screenshot.png)
+
 ## Install (Arch, CachyOS)
+
+Download the package from the latest release and install it:
+
+    sudo pacman -U neewer-light-*-x86_64.pkg.tar.zst
+
+Or build it from this folder:
 
     makepkg -sif         # build and install; run again to update
     sudo pacman -R neewer-light   # uninstall

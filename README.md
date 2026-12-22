@@ -24,3 +24,12 @@ To save a preset, type a name and press "Save as preset" on any tab.
 Presets are stored in `~/.config/neewer-light/presets.json`.
 
 Command format follows [NeewerLite](https://github.com/keefo/NeewerLite).
+
+## License
+
+Copyright (C) 2026 Marcus Walton
+
+This program is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. It comes with no warranty. See [LICENSE](LICENSE).

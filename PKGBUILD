@@ -4,6 +4,7 @@ pkgver=2.0.0
 pkgrel=1
 pkgdesc="Control a NEEWER-GL1C light over Bluetooth LE"
 arch=('x86_64')
+license=('GPL-3.0-or-later')
 url="https://server.thelordm.com/marcus/neewer-light"
 # the libraries after bluez are loaded at run time by the window toolkit
 depends=('dbus' 'bluez' 'libglvnd' 'libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxi' 'libxkbcommon-x11')

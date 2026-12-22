@@ -41,7 +41,7 @@ so treat them as untested, and please report what does or does not work.
 - A model the app does not recognise gets power, brightness and temperature.
 - Neewer Home lights (names starting `NH-`) use another protocol and are not supported.
 
-Pick a colour on the wheel (click, drag or arrow keys), or use the White or Effects tab.
+Choose CCT, HSI, Scene or Presets in the sidebar. On HSI, pick a colour on the wheel (click, drag or arrow keys).
 
 To save a preset, type a name and press "Save as preset" on any tab.
 Presets are stored in `~/.config/neewer-light/presets.json`.

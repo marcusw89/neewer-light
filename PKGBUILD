@@ -1,7 +1,7 @@
 # Local package: build and install with `makepkg -sif` from this folder.
 pkgname=neewer-light
 pkgver=2.0.0
-pkgrel=1
+pkgrel=2
 pkgdesc="Control a NEEWER-GL1C light over Bluetooth LE"
 arch=('x86_64')
 license=('GPL-3.0-or-later')
@@ -24,4 +24,5 @@ check() {
 package() {
     install -Dm755 "$startdir/target/release/neewer-light" -t "$pkgdir/usr/bin"
     install -Dm644 "$startdir/neewer-light.desktop" -t "$pkgdir/usr/share/applications"
+    install -Dm644 "$startdir/neewer-light.svg" -t "$pkgdir/usr/share/icons/hicolor/scalable/apps"
 }

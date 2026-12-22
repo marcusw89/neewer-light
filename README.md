@@ -2,7 +2,7 @@
 
 Desktop control for Neewer lights over Bluetooth LE (Linux).
 
-![The Neewer Light window: colour wheel, brightness and presets](screenshot.png)
+![The Neewer Light window: HSI colour wheel, brightness and lights](screenshot.png)
 
 ## Install (Arch, CachyOS)
 
@@ -41,9 +41,9 @@ so treat them as untested, and please report what does or does not work.
 - A model the app does not recognise gets power, brightness and temperature.
 - Neewer Home lights (names starting `NH-`) use another protocol and are not supported.
 
-Pick a colour on the wheel (click, drag or arrow keys), or use the White or Effects tab.
+Pick a colour on the HSI tab (click, drag or arrow keys), or use the CCT or SCENE tab.
 
-To save a preset, type a name and press "Save as preset" on any tab.
+To save a preset, type a name and press "Save as preset" on any tab. In a narrow window the presets are behind the bookmark button.
 Presets are stored in `~/.config/neewer-light/presets.json`.
 The window opens on the settings you last used.
 

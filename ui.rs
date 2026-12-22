@@ -4,54 +4,7 @@ use std::{cell::Cell, collections::BTreeMap, path::PathBuf, sync::{Arc, Mutex, m
 use eframe::egui::{self, Color32, Key, Sense, Stroke, vec2};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
-use crate::{lights::{self, Action, Effects}, link::{Request, Status, run_link}, protocol::*, store::*};
-
-pub const BG: Color32 = Color32::from_rgb(0x0f, 0x10, 0x14);
-
-pub const CARD: Color32 = Color32::from_rgb(0x19, 0x1b, 0x21);
-
-const CONTROL: Color32 = Color32::from_rgb(0x26, 0x29, 0x32);
-
-pub const ACCENT: Color32 = Color32::from_rgb(0x5b, 0x8c, 0xff);
-
-/// Text on top of the accent colour.
-const ON_ACCENT: Color32 = Color32::from_rgb(0x0b, 0x10, 0x20);
-
-fn theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG;
-    visuals.extreme_bg_color = BG; // text boxes
-    visuals.selection.bg_fill = ACCENT;
-    visuals.selection.stroke.color = ON_ACCENT;
-    visuals.slider_trailing_fill = true;
-    visuals.handle_shape = egui::style::HandleShape::Circle;
-    let widgets = &mut visuals.widgets;
-    widgets.noninteractive.bg_stroke.color = CONTROL; // separators
-    for (widget, fill) in [(&mut widgets.inactive, CONTROL), (&mut widgets.hovered, Color32::from_rgb(0x32, 0x36, 0x42)), (&mut widgets.active, Color32::from_rgb(0x3c, 0x41, 0x50))] {
-        widget.bg_fill = fill;
-        widget.weak_bg_fill = fill;
-        widget.corner_radius = egui::CornerRadius::same(10);
-    }
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.set_visuals(visuals);
-    ctx.all_styles_mut(|style| {
-        style.spacing.button_padding = vec2(14.0, 7.0);
-        style.spacing.item_spacing = vec2(8.0, 10.0);
-        style.spacing.interact_size.y = 32.0;
-        style.spacing.slider_rail_height = 8.0;
-        for (kind, size) in [(egui::TextStyle::Heading, 20.0), (egui::TextStyle::Body, 14.0), (egui::TextStyle::Button, 14.0)] {
-            style.text_styles.insert(kind, egui::FontId::proportional(size));
-        }
-    });
-}
-
-/// A rounded panel that takes the full width.
-fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new().fill(CARD).corner_radius(16).inner_margin(16).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        content(ui);
-    });
-}
+use crate::{lights::{self, Action, Effects}, link::{Request, Status, run_link}, protocol::*, store::*, style::*};
 
 /// Point relative to the wheel centre -> (hue, saturation).
 pub fn wheel_pick(dx: f32, dy: f32, radius: f32) -> (u16, u16) {
@@ -114,33 +67,23 @@ pub fn colour_wheel(ui: &mut egui::Ui, [hue, sat, _]: &mut [u16; 3], size: f32) 
     before != (*hue, *sat)
 }
 
-/// Tighter spacing, so a long list of chips leaves room for its sliders.
-fn compact(ui: &mut egui::Ui) {
-    let spacing = ui.spacing_mut();
-    spacing.button_padding = vec2(10.0, 4.0);
-    spacing.item_spacing = vec2(6.0, 6.0);
-    spacing.interact_size.y = 28.0;
+/// The icon beside each effect and each older scene.
+const EFFECT_ICONS: [&str; 17] = ["⚡", "📷", "💡", "💥", "🔧", "🔆", "🌈", "💓", "💗", "🚓", "🕯", "🔄", "🔁", "🔃", "📺", "🎆", "🎉"];
+const SCENE_ICONS: [&str; 9] = ["🚓", "🚑", "🚒", "🎆", "🎉", "🕯", "📷", "📺", "⚡"];
+
+/// Track colours from no light to full light.
+fn brightness_track() -> Track {
+    Track::Fade(vec![Color32::from_gray(0x60), Color32::WHITE])
 }
 
-/// A pill that shows whether it is chosen.
-fn chip<'a>(chosen: bool, text: &'a str) -> egui::Button<'a> {
-    egui::Button::selectable(chosen, text).frame_when_inactive(true).corner_radius(16)
-}
-
-/// Labelled slider; `shown` is the formatted value.
-pub fn slider(ui: &mut egui::Ui, title: &str, value: &mut u16, low: u16, high: u16, shown: impl Fn(u16) -> String) -> bool {
-    ui.add_space(6.0);
-    let label = ui.horizontal(|ui| {
-        let label = ui.label(title);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(shown(*value)));
-        label
-    });
-    ui.spacing_mut().slider_width = ui.available_width();
-    ui.add(egui::Slider::new(value, low..=high).show_value(false)).labelled_by(label.inner.id).changed()
-}
-
-pub fn accent_button(text: &str) -> egui::Button<'_> {
-    egui::Button::new(egui::RichText::new(text).color(ON_ACCENT)).fill(ACCENT)
+/// The colours that suit a slider of an effect.
+fn track(key: &str) -> Track {
+    match key {
+        "temp" | "temp2" => Track::Fade(vec![Color32::from_rgb(0xff, 0xb4, 0x6b), Color32::WHITE, Color32::from_rgb(0x86, 0xdc, 0xf5)]),
+        "hue" | "hue2" => Track::Fade((0..=6).map(|i| to_colour(i * 60 % 360, 100)).collect()),
+        "bri" | "low" => brightness_track(),
+        _ => Track::Blocks,
+    }
 }
 
 pub struct App {
@@ -166,6 +109,8 @@ pub struct App {
     devices_seen: Option<SystemTime>,
     /// scene number and brightness, for lights with fixed scenes
     scene: [u16; 2],
+    /// the presets page is open, in a window too narrow to show it at the side
+    browsing: bool,
 }
 
 /// What the ticked lights can do between them.
@@ -243,6 +188,7 @@ impl App {
             devices: load_devices(),
             devices_seen: modified(&devices_path()),
             scene: [1, 30],
+            browsing: false,
         };
         app.reload();
         app
@@ -376,48 +322,50 @@ impl App {
         if (self.tab == Kind::Colour && !can.rgb) || (self.tab == Kind::Effect && !can.effects) {
             self.tab = Kind::White;
         }
-        let tabs: Vec<_> = [(Kind::Colour, "Colour", can.rgb), (Kind::White, "White", true), (Kind::Effect, "Effects", can.effects)]
-            .into_iter().filter(|t| t.2).collect();
-        egui::Frame::new().fill(BG).corner_radius(12).inner_margin(4).show(ui, |ui| {
-            ui.columns(tabs.len(), |columns| {
-                for (column, (kind, title, _)) in columns.iter_mut().zip(&tabs) {
-                    let tab = egui::Button::selectable(self.tab == *kind, *title).min_size(vec2(0.0, 32.0));
-                    if column.vertical_centered_justified(|ui| ui.add(tab)).inner.clicked() {
-                        self.tab = *kind;
-                    }
+        ui.horizontal(|ui| {
+            let tabs = [(Kind::White, "CCT", true), (Kind::Colour, "HSI", can.rgb), (Kind::Effect, "SCENE", can.effects)];
+            let count = tabs.iter().filter(|t| t.2).count() as f32;
+            let width = (ui.available_width() - ui.spacing().item_spacing.x * (count - 1.0)) / count;
+            for (kind, title, _) in tabs.into_iter().filter(|t| t.2) {
+                let chosen = self.tab == kind;
+                let tab = egui::Button::selectable(chosen, title).min_size(vec2(width, 34.0));
+                let tab = if chosen { tab.fill(PANEL) } else { tab };
+                if ui.add(tab).clicked() {
+                    self.tab = kind;
                 }
-            });
+            }
         });
         let mut changed = false;
         match self.tab {
             Kind::White => {
                 let [bri, kelvin] = &mut self.white;
-                changed |= slider(ui, "Brightness", bri, 0, 100, |v| format!("{v}%"));
+                changed |= slider(ui, "Brightness", bri, 0, 100, brightness_track(), |v| format!("{v}%"));
                 let mut hundreds = *kelvin / 100;
-                if slider(ui, "Temperature", &mut hundreds, can.coolest, can.warmest, |v| format!("{v}00 K")) {
+                if slider(ui, "CCT", &mut hundreds, can.coolest, can.warmest, track("temp"), |v| format!("{v}00K")) {
                     *kelvin = hundreds * 100;
                     changed = true;
                 }
             }
             Kind::Effect if can.scenes => {
+                ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    compact(ui);
-                    for (index, title) in SCENES.iter().enumerate() {
+                    for (index, (title, icon)) in SCENES.iter().zip(SCENE_ICONS).enumerate() {
                         let number = index as u16 + 1;
-                        if ui.add(chip(self.scene[0] == number, title)).clicked() {
+                        if tile(ui, icon, title, self.scene[0] == number) {
                             self.scene[0] = number;
                             changed = true;
                         }
                     }
                 });
-                changed |= slider(ui, "Brightness", &mut self.scene[1], 0, 100, |v| format!("{v}%"));
+                changed |= slider(ui, "Brightness", &mut self.scene[1], 0, 100, brightness_track(), |v| format!("{v}%"));
             }
             Kind::Effect => {
+                ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    compact(ui);
-                    for (index, (title, _)) in EFFECTS.iter().enumerate() {
+                    ui.spacing_mut().item_spacing = vec2(2.0, 4.0);
+                    for (index, ((title, _), icon)) in EFFECTS.iter().zip(EFFECT_ICONS).enumerate() {
                         let number = index as u16 + 1;
-                        if ui.add(chip(self.effect == number, title)).clicked() {
+                        if tile(ui, icon, title, self.effect == number) {
                             self.effect = number;
                             changed = true;
                         }
@@ -426,9 +374,9 @@ impl App {
                 for key in controls(self.effect) {
                     let &(_, title, low, high, _) = CONTROLS.iter().find(|c| c.0 == key).unwrap();
                     let value = self.fx.get_mut(key).unwrap();
-                    changed |= slider(ui, title, value, low, high, |v| match key {
+                    changed |= slider(ui, title, value, low, high, track(key), |v| match key {
                         "low" | "bri" | "sat" => format!("{v}%"),
-                        "temp" | "temp2" => format!("{v}00 K"),
+                        "temp" | "temp2" => format!("{v}00K"),
                         "hue" | "hue2" => format!("{v}\u{b0}"),
                         "car" => CAR[v as usize].into(),
                         "mix" => MIX[v as usize].into(),
@@ -438,23 +386,26 @@ impl App {
             }
             _ => {
                 // leaves room under the wheel for the slider and buttons
-                let size = ui.available_width().min(height - 300.0).clamp(180.0, 600.0);
+                let size = ui.available_width().min(height - 210.0).clamp(180.0, 420.0);
+                ui.add_space(8.0);
                 ui.vertical_centered(|ui| changed |= colour_wheel(ui, &mut self.colour, size));
-                changed |= slider(ui, "Brightness", &mut self.colour[2], 0, 100, |v| format!("{v}%"));
+                changed |= slider(ui, "Brightness", &mut self.colour[2], 0, 100, brightness_track(), |v| format!("{v}%"));
             }
         }
         if changed {
             self.apply(self.tab);
         }
-        ui.add_space(8.0);
-        let kind = match self.tab { Kind::White => "white", Kind::Effect => "effect", _ => "colour" };
+        ui.add_space(16.0);
+        let kind = match self.tab { Kind::White => "CCT", Kind::Effect => "scene", _ => "HSI" };
         ui.columns(2, |columns| {
             let size = vec2(0.0, 38.0);
             let label = format!("Use {kind}");
-            if columns[0].vertical_centered_justified(|ui| ui.add(accent_button(&label).min_size(size))).inner.clicked() {
+            if columns[0].vertical_centered_justified(|ui| ui.add(egui::Button::new(&label).fill(ACCENT).min_size(size))).inner.clicked() {
                 self.apply(self.tab);
             }
             if columns[1].vertical_centered_justified(|ui| ui.add(egui::Button::new("Save as preset").min_size(size))).inner.clicked() {
+                // with no name yet, show where to type one; a wide window already does
+                self.browsing = self.name.trim().is_empty();
                 self.save();
             }
         });
@@ -463,23 +414,23 @@ impl App {
     /// A toggle for each light seen; commands go to the ticked ones.
     fn lights(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
-        ui.horizontal_wrapped(|ui| {
+        {
             let names: Vec<String> = self.devices.values().map(|d| lights::model_name(&d.0).to_owned()).collect();
             for ((address, (_, on)), name) in self.devices.iter_mut().zip(&names) {
                 // two of one model are told apart by the end of their address
                 let twin = names.iter().filter(|n| *n == name).count() > 1;
                 let label = if twin { format!("{name} {}", &address[address.len().saturating_sub(5)..]) } else { name.clone() };
-                if ui.add(chip(*on, &label)).clicked() {
+                if ui.add(egui::Button::selectable(*on, label).frame_when_inactive(true)).clicked() {
                     *on = !*on;
                     changed = true;
                 }
             }
-            if ui.button("Find lights").clicked() {
+            if round(ui, "🔍", 32.0, false).on_hover_text("Find lights").clicked() {
                 if let Some(commands) = &self.commands {
                     let _ = commands.send(Request::Sync);
                 }
             }
-        });
+        }
         if changed {
             if let Err(error) = save_devices(&self.devices) {
                 self.status.set(format!("Could not save the list of lights: {error}"));
@@ -492,12 +443,15 @@ impl App {
     }
 
     fn saved(&mut self, ui: &mut egui::Ui, scrolls: bool) {
-        ui.heading("Presets");
         let label = ui.label(egui::RichText::new("Name (an existing one is replaced)").weak().size(12.0));
         let name = egui::TextEdit::singleline(&mut self.name).hint_text("Preset name").margin(vec2(10.0, 8.0));
         ui.add(name.desired_width(f32::INFINITY)).labelled_by(label.id);
         let mut wanted = None;
         ui.horizontal(|ui| {
+            // saves what the last open tab shows
+            if ui.button("Save").clicked() {
+                self.save();
+            }
             if ui.button("Apply").clicked() {
                 wanted = self.selected.clone();
             }
@@ -517,8 +471,10 @@ impl App {
         // below the controls the whole page scrolls instead
         egui::ScrollArea::new([false, scrolls]).auto_shrink([false, !scrolls]).show(ui, |ui| {
             for label in self.presets.keys() {
-                let row = egui::Button::selectable(self.selected.as_ref() == Some(label), label).right_text("");
-                let row = ui.add(row.min_size(vec2(ui.available_width(), 34.0)));
+                let chosen = self.selected.as_ref() == Some(label);
+                let row = egui::Button::selectable(chosen, format!("💡   {label}")).frame_when_inactive(true).right_text("");
+                let row = if chosen { row } else { row.fill(PANEL) };
+                let row = ui.add(row.min_size(vec2(ui.available_width(), 48.0)));
                 if row.clicked() {
                     self.selected = Some(label.clone());
                     self.deleting = None;
@@ -552,45 +508,62 @@ impl eframe::App for App {
         }
         ui.ctx().request_repaint_after(Duration::from_secs(1));
 
-        let margin = |fill| egui::Frame::new().fill(fill).inner_margin(12);
-        egui::Panel::top("header").frame(margin(BG)).show_separator_line(false).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Neewer Light");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new("Off").min_size(vec2(64.0, 34.0))).clicked() {
-                        self.power(false);
-                    }
-                    if ui.add(accent_button("On").min_size(vec2(64.0, 34.0))).clicked() {
-                        self.power(true);
-                    }
-                });
-            });
+        let frame = |fill| egui::Frame::new().fill(fill).inner_margin(12);
+        // presets sit beside the controls when there is room, otherwise on their own page
+        let wide = ui.available_width() >= 720.0;
+        self.browsing &= !wide;
+        egui::Panel::top("header").frame(frame(BG)).show_separator_line(false).show(ui, |ui| {
+            let names: Vec<&str> = self.devices.values().filter(|d| d.1).map(|d| lights::model_name(&d.0)).collect();
+            let title = match (self.browsing, names.is_empty()) {
+                (true, _) => "Presets".into(),
+                (false, true) => "Neewer Light".into(),
+                (false, false) => names.join(" · "),
+            };
+            let row = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover()).0;
+            ui.painter().text(row.center(), egui::Align2::CENTER_CENTER, title, egui::TextStyle::Heading.resolve(ui.style()), Color32::WHITE);
+            if self.browsing {
+                let back = egui::Rect::from_min_size(row.min, vec2(30.0, 30.0));
+                if ui.put(back, egui::Button::new("⬅").frame(false)).on_hover_text("Back").clicked() {
+                    self.browsing = false;
+                }
+            }
         });
-        egui::Panel::bottom("status").frame(margin(BG)).show_separator_line(false).show(ui, |ui| {
+        egui::Panel::bottom("bar").frame(frame(BG)).show_separator_line(false).show(ui, |ui| {
             let status = self.status.get();
             // green when connected, amber while searching or after a problem
             let dot = if status.starts_with("Connected") { Color32::from_rgb(0x4a, 0xd2, 0x8a) } else { Color32::from_rgb(0xf0, 0xb4, 0x4c) };
             ui.horizontal_wrapped(|ui| {
                 let (rect, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                 ui.painter().circle_filled(rect.center(), 4.0, dot);
-                ui.weak(status);
+                ui.weak(egui::RichText::new(status).size(12.0));
+            });
+            egui::Frame::new().fill(PANEL).corner_radius(26).inner_margin(8).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if round(ui, "On", 36.0, true).clicked() {
+                        self.power(true);
+                    }
+                    if round(ui, "Off", 36.0, false).clicked() {
+                        self.power(false);
+                    }
+                    ui.separator();
+                    self.lights(ui);
+                    if !wide && round(ui, "🔖", 32.0, self.browsing).on_hover_text("Presets").clicked() {
+                        self.browsing = !self.browsing;
+                    }
+                });
             });
         });
-        // presets sit beside the controls when there is room, otherwise below them
-        let wide = ui.available_width() >= 520.0;
-        let body = egui::Frame::new().fill(BG).inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 0 });
         if wide {
-            egui::Panel::right("presets").exact_size(230.0).resizable(false).show_separator_line(false)
-                .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin { left: 0, right: 12, top: 0, bottom: 0 }))
-                .show(ui, |ui| card(ui, |ui| self.saved(ui, true)));
+            egui::Panel::right("presets").exact_size(260.0).resizable(false).show_separator_line(false)
+                .frame(frame(BG)).show(ui, |ui| self.saved(ui, true));
         }
-        egui::CentralPanel::default().frame(body).show(ui, |ui| {
+        egui::CentralPanel::default().frame(frame(BG)).show(ui, |ui| {
             let height = ui.available_height();
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                card(ui, |ui| self.lights(ui));
-                card(ui, |ui| self.tabs(ui, height));
-                if !wide {
-                    card(ui, |ui| self.saved(ui, false));
+                if self.browsing {
+                    self.saved(ui, false);
+                } else {
+                    self.tabs(ui, height);
                 }
             });
         });
@@ -606,7 +579,7 @@ pub fn open_window() -> eframe::Result {
     let viewport = egui::ViewportBuilder::default()
         .with_app_id("neewer-light")
         .with_title("Neewer Light")
-        .with_inner_size([620.0, 780.0])
+        .with_inner_size([440.0, 800.0])
         .with_min_inner_size([360.0, 420.0]);
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     let (done, closed) = mpsc::channel();

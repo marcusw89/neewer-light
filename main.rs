@@ -5,6 +5,7 @@ mod lights;
 mod link;
 mod protocol;
 mod store;
+mod style;
 mod ui;
 
 use std::process::ExitCode;

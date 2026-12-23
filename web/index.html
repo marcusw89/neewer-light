@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width">
+  <title>Neewer Light</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <nav id="rail">
+    <button data-page="Cct"><i class="icon">&#xE5CC;</i>CCT</button>
+    <button data-page="Hsi"><i class="icon">&#xE6C8;</i>HSI</button>
+    <button data-page="Scene"><i class="icon">&#xE8C2;</i>Scene</button>
+    <button data-page="Presets"><i class="icon">&#xE0EA;</i>Presets</button>
+  </nav>
+  <main>
+    <header>
+      <h1 id="heading"></h1>
+      <div class="row wrap">
+        <input id="power" type="checkbox" role="switch" aria-label="Power">
+        <span id="power-text"></span>
+        <span id="lamps" class="row wrap"></span>
+        <button id="find" class="pill" aria-label="Find lights"><i class="icon">&#xE30C;</i></button>
+      </div>
+    </header>
+    <div id="body">
+      <div id="side">
+        <section class="card" id="quick">
+          <label for="preset">Preset</label>
+          <select id="preset"></select>
+          <form class="row"><input class="name" placeholder="Preset name" aria-label="Preset name"><button class="pill">Save</button></form>
+        </section>
+        <div id="controls">
+          <section class="card" id="wheel-card"><div id="wheel" tabindex="0" role="slider"><span id="marker"></span></div></section>
+          <div id="sliders"></div>
+          <button id="use"></button>
+        </div>
+      </div>
+      <div id="beside">
+        <section class="card" id="tiles"></section>
+        <div id="preview"><div id="swatch"></div><span id="preview-text"></span></div>
+      </div>
+      <section class="card" id="presets-page">
+        <small>Name (an existing one is replaced)</small>
+        <form class="column"><input class="name" placeholder="Preset name" aria-label="Preset name">
+          <div class="row"><button class="pill">Save</button><button type="button" class="pill" id="apply">Apply</button><button type="button" class="pill" id="delete"></button></div>
+        </form>
+        <div id="list"></div>
+      </section>
+    </div>
+    <footer><span id="dot"></span><span id="status"></span></footer>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+{
+  "productName": "Neewer Light",
+  "identifier": "com.thelordm.neewer-light",
+  "build": { "frontendDist": "web" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [{ "title": "Neewer Light", "width": 960, "height": 720, "minWidth": 360, "minHeight": 420 }],
+    "security": { "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost" }
+  },
+  "bundle": { "active": false, "icon": ["icons/icon.png"] }
+}

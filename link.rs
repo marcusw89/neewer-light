@@ -2,7 +2,6 @@
 use std::{sync::{Arc, Mutex}, time::Duration};
 
 use bluer::{Adapter, AdapterEvent, Address, Device, Uuid, gatt::{WriteOp, remote::{Characteristic, CharacteristicWriteRequest}}};
-use eframe::egui;
 use futures::StreamExt;
 use tokio::{sync::mpsc::{UnboundedReceiver, unbounded_channel}, time::Instant};
 
@@ -21,13 +20,13 @@ pub fn switch(on: bool) -> Result<(), String> {
     save_power(on).map_err(|e| format!("Could not save the power state: {e}"))
 }
 
+/// The worker's latest message; the window reads it a few times a second.
 #[derive(Clone)]
-pub struct Status(pub Arc<Mutex<String>>, pub egui::Context);
+pub struct Status(pub Arc<Mutex<String>>);
 
 impl Status {
     pub fn set(&self, text: impl Into<String>) {
         *self.0.lock().unwrap() = text.into();
-        self.1.request_repaint();
     }
     pub fn get(&self) -> String {
         self.0.lock().unwrap().clone()
@@ -258,7 +257,7 @@ pub fn send_once(action: Action) -> Result<(), String> {
         let (sender, receiver) = unbounded_channel();
         let _ = sender.send(Request::Send(action)); // the receiver is right here
         drop(sender);
-        let (links, result) = run_link(receiver, Status(Default::default(), Default::default())).await;
+        let (links, result) = run_link(receiver, Status(Default::default())).await;
         // leave connections that an open window is using
         for light in links.iter().filter(|l| l.opened) {
             let _ = light.device.disconnect().await;

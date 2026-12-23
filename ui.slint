@@ -1,0 +1,385 @@
+// The window, drawn with Slint. All behaviour is in state.rs.
+import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import "fonts/Inter-Regular.ttf";
+import "fonts/Inter-SemiBold.ttf";
+import "fonts/Phosphor.ttf";
+
+export struct SliderData { key: string, value: int, low: int, high: int, text: string, track: image, blocks: bool }
+export struct TileData { number: int, title: string, icon: string, chosen: bool }
+export struct LampData { address: string, label: string, on: bool }
+
+global Look {
+    out property <color> bg: #0e0e10;
+    out property <color> panel: #1e1e1e;
+    out property <color> control: #3a3a3a;
+    out property <color> accent: #0057ff;
+    out property <color> weak: #8b8b8b;
+}
+
+// A button with any content, usable from the keyboard.
+component Press inherits Rectangle {
+    in property <string> name;
+    in property <color> fill: Look.control;
+    callback clicked;
+    background: area.has-hover ? fill.brighter(15%) : fill;
+    border-radius: 8px;
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: white;
+    accessible-role: button;
+    accessible-label: name;
+    accessible-action-default => { clicked(); }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") { root.clicked(); return accept; }
+            reject
+        }
+    }
+    area := TouchArea { clicked => { root.clicked(); } }
+    @children
+}
+
+component TextButton inherits Press {
+    in property <string> label <=> t.text;
+    name: label;
+    height: 36px;
+    min-width: t.preferred-width + 28px;
+    t := Text { color: white; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
+}
+
+component Icon inherits Text {
+    font-family: "Phosphor";
+    color: white;
+    horizontal-alignment: center;
+    vertical-alignment: center;
+}
+
+component Card inherits Rectangle {
+    background: Look.panel;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: #ffffff0d;
+    drop-shadow-offset-y: 6px;
+    drop-shadow-blur: 18px;
+    drop-shadow-color: #00000099;
+    VerticalLayout { padding: 14px; spacing: 8px; @children }
+}
+
+component Switch inherits Rectangle {
+    in property <bool> on;
+    callback toggled(bool);
+    width: 52px;
+    height: 28px;
+    border-radius: 14px;
+    background: on ? Look.accent : Look.control;
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: white;
+    accessible-role: switch;
+    accessible-label: "Power";
+    accessible-checked: on;
+    accessible-action-default => { toggled(!on); }
+    Rectangle { x: root.on ? parent.width - self.width - 3px : 3px; y: 3px; width: 22px; height: 22px; border-radius: 11px; background: white; }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") { root.toggled(!root.on); return accept; }
+            reject
+        }
+    }
+    TouchArea { clicked => { root.toggled(!root.on); } }
+}
+
+component ValueSlider inherits Card {
+    in property <SliderData> data;
+    callback changed(int);
+    property <float> at: (data.value - data.low) / max(1, data.high - data.low);
+    function set(value: int) { changed(clamp(value, data.low, data.high)); }
+    Text { text: data.text; color: white; font-size: 14px; horizontal-alignment: center; }
+    HorizontalLayout {
+        spacing: 8px;
+        Press {
+            name: "Less"; width: 28px; height: 28px; border-radius: 14px;
+            clicked => { set(data.value - 1); }
+            Text { text: "−"; color: white; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
+        }
+        track := Rectangle {
+            height: 28px;
+            horizontal-stretch: 1;
+            accessible-role: slider;
+            accessible-label: data.text;
+            accessible-value: data.value;
+            accessible-value-minimum: data.low;
+            accessible-value-maximum: data.high;
+            if !data.blocks: Image { x: 3px; y: 8px; width: parent.width - 6px; height: 12px; source: data.track; image-fit: fill; }
+            if data.blocks: Rectangle {
+                property <int> count: min(20, data.high - data.low + 1);
+                for i in count: Rectangle {
+                    x: 3px + i * (track.width - 6px) / parent.count;
+                    y: 8px;
+                    width: (track.width - 6px) / parent.count - 3px;
+                    height: 12px;
+                    border-radius: 2px;
+                    background: i <= at * (parent.count - 1) ? #86dcf5 : Look.control;
+                }
+            }
+            Rectangle { x: at * (parent.width - 6px) - (focus.has-focus ? 1px : 0px); y: 2px; width: focus.has-focus ? 9px : 7px; height: 24px; border-radius: 3.5px; background: white; }
+            focus := FocusScope {
+                key-pressed(event) => {
+                    if (event.text == Key.LeftArrow || event.text == Key.DownArrow) { set(data.value - 1); return accept; }
+                    if (event.text == Key.RightArrow || event.text == Key.UpArrow) { set(data.value + 1); return accept; }
+                    reject
+                }
+            }
+            drag := TouchArea {
+                function pick() { set(data.low + round(clamp((self.mouse-x - 3px) / (self.width - 6px), 0, 1) * (data.high - data.low))); }
+                pointer-event(event) => { if (event.kind == PointerEventKind.down) { focus.focus(); pick(); } }
+                moved => { if (self.pressed) { pick(); } }
+            }
+        }
+        Press {
+            name: "More"; width: 28px; height: 28px; border-radius: 14px;
+            clicked => { set(data.value + 1); }
+            Text { text: "+"; color: white; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
+        }
+    }
+}
+
+export global App {
+    in property <string> heading;
+    in property <bool> on;
+    in property <[LampData]> lamps;
+    in property <string> status;
+    in property <bool> connected;
+    in property <int> page; // 0 CCT, 1 HSI, 2 Scene, 3 Presets
+    in property <bool> can-hsi;
+    in property <bool> can-scene;
+    in property <[SliderData]> sliders;
+    in property <[TileData]> tiles;
+    in property <image> wheel-image;
+    in property <int> hue;
+    in property <int> sat;
+    in property <color> marker;
+    in property <color> preview;
+    in property <string> preview-text;
+    in property <[string]> presets;
+    in property <string> selected;
+    in-out property <int> selected-index;
+    in property <bool> confirming;
+    in property <string> use-label;
+    in-out property <string> preset-name;
+
+    callback open(int);
+    callback power(bool);
+    callback lamp(string);
+    callback find();
+    callback slide(string, int);
+    callback wheel(float, float, float);
+    callback nudge(int, int);
+    callback pick(int);
+    callback use();
+    callback select(string);
+    callback use-preset(string);
+    callback save();
+    callback delete();
+}
+
+component Quick inherits Card {
+    Text { text: "Preset"; color: white; }
+    Rectangle {
+        height: 32px;
+        ComboBox {
+            width: parent.width;
+            model: App.presets;
+            current-index <=> App.selected-index;
+            selected(value) => { App.use-preset(value); }
+        }
+        // drawn over the box; text does not take clicks
+        Text { x: 12px; height: parent.height; vertical-alignment: center; text: App.selected-index < 0 ? "Choose a preset" : ""; color: Look.weak; }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        LineEdit { horizontal-stretch: 1; placeholder-text: "Preset name"; text <=> App.preset-name; accepted => { App.save(); } }
+        TextButton { label: "Save"; clicked => { App.save(); } }
+    }
+}
+
+component Controls inherits VerticalLayout {
+    spacing: 12px;
+    alignment: start;
+    if App.page == 1: Card {
+        Rectangle {
+            height: 240px;
+            Image {
+                width: 240px; height: 240px;
+                source: App.wheel-image;
+                accessible-role: slider;
+                accessible-label: "Colour wheel: hue " + App.hue + ", saturation " + App.sat;
+                property <length> radius: 110px;
+                Rectangle {
+                    x: parent.width / 2 + parent.radius * cos(App.hue * 1deg) * App.sat / 100 - self.width / 2;
+                    y: parent.height / 2 - parent.radius * sin(App.hue * 1deg) * App.sat / 100 - self.height / 2;
+                    width: 21px; height: 21px; border-radius: 10.5px;
+                    background: App.marker;
+                    border-width: 3px;
+                    border-color: focus.has-focus ? Look.accent : white;
+                }
+                focus := FocusScope {
+                    key-pressed(event) => {
+                        if (event.text == Key.LeftArrow) { App.nudge(5, 0); return accept; }
+                        if (event.text == Key.RightArrow) { App.nudge(-5, 0); return accept; }
+                        if (event.text == Key.UpArrow) { App.nudge(0, 5); return accept; }
+                        if (event.text == Key.DownArrow) { App.nudge(0, -5); return accept; }
+                        reject
+                    }
+                }
+                TouchArea {
+                    function send() { App.wheel((self.mouse-x - self.width / 2) / 1px, (self.mouse-y - self.height / 2) / 1px, 110); }
+                    pointer-event(event) => { if (event.kind == PointerEventKind.down) { focus.focus(); send(); } }
+                    moved => { if (self.pressed) { send(); } }
+                }
+            }
+        }
+    }
+    for s in App.sliders: ValueSlider { data: s; changed(v) => { App.slide(s.key, v); } }
+    TextButton { label: App.use-label; fill: Look.accent; height: 40px; clicked => { App.use(); } }
+}
+
+component Tiles inherits Card {
+    flow := Rectangle {
+        property <int> columns: max(1, floor((self.width + 8px) / 84px));
+        height: ceil(App.tiles.length / self.columns) * 84px;
+        for tile[i] in App.tiles: Rectangle {
+            x: mod(i, flow.columns) * 84px;
+            y: floor(i / flow.columns) * 84px;
+            width: 76px;
+            height: 76px;
+            Press {
+                name: tile.title; x: 13px; y: 0; width: 50px; height: 50px; border-radius: 25px;
+                fill: tile.chosen ? Look.accent : Look.control;
+                clicked => { App.pick(tile.number); }
+                Icon { text: tile.icon; font-size: 26px; }
+            }
+            Text { y: 56px; width: parent.width; text: tile.title; font-size: 11px; color: tile.chosen ? white : Look.weak; horizontal-alignment: center; }
+        }
+    }
+}
+
+component Preview inherits VerticalLayout {
+    padding: 24px;
+    spacing: 10px;
+    alignment: start;
+    HorizontalLayout { alignment: center; Rectangle { width: 320px; height: 320px; border-radius: 16px; background: App.preview; } }
+    Text { text: App.preview-text; color: Look.weak; horizontal-alignment: center; }
+}
+
+component PresetsPage inherits Card {
+    Text { text: "Name (an existing one is replaced)"; color: Look.weak; font-size: 12px; }
+    LineEdit { placeholder-text: "Preset name"; text <=> App.preset-name; accepted => { App.save(); } }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        TextButton { label: "Save"; clicked => { App.save(); } }
+        TextButton { label: "Apply"; clicked => { App.use-preset(App.selected); } }
+        TextButton { label: App.confirming ? "Confirm delete" : "Delete"; clicked => { App.delete(); } }
+    }
+    for label in App.presets: Press {
+        name: label;
+        height: 48px;
+        fill: label == App.selected ? Look.accent : Look.panel;
+        clicked => { App.select(label); }
+        HorizontalLayout {
+            padding-left: 14px;
+            spacing: 10px;
+            alignment: start;
+            Icon { text: "\u{E2DC}"; font-size: 18px; }
+            Text { text: label; color: white; vertical-alignment: center; }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Neewer Light";
+    background: Look.bg;
+    default-font-family: "Inter";
+    preferred-width: 960px;
+    preferred-height: 720px;
+    min-width: 360px;
+    min-height: 420px;
+
+    // room for the rail, the control column and something beside it
+    property <bool> wide: self.width >= 724px;
+
+    HorizontalLayout {
+        x: 0; y: 0; width: root.width; height: root.height;
+        Rectangle {
+            width: 84px;
+            background: Look.panel;
+            VerticalLayout {
+                alignment: start;
+                for entry[i] in [
+                    { icon: "\u{E5CC}", name: "CCT" }, { icon: "\u{E6C8}", name: "HSI" },
+                    { icon: "\u{E8C2}", name: "Scene" }, { icon: "\u{E0EA}", name: "Presets" }
+                ]: Press {
+                    property <bool> shown: (i != 1 || App.can-hsi) && (i != 2 || App.can-scene);
+                    name: entry.name;
+                    visible: shown;
+                    height: shown ? 68px : 0px;
+                    border-radius: 0;
+                    fill: App.page == i ? Look.accent : Look.panel;
+                    clicked => { App.open(i); }
+                    Icon { y: 10px; width: parent.width; height: 28px; text: entry.icon; font-size: 24px; }
+                    Text { y: 44px; width: parent.width; text: entry.name; color: white; font-size: 12px; horizontal-alignment: center; }
+                }
+            }
+        }
+        VerticalLayout {
+            padding: 12px;
+            spacing: 12px;
+            horizontal-stretch: 1;
+            Text { text: App.heading; color: white; font-size: 20px; font-weight: 600; overflow: elide; }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                VerticalLayout { alignment: center; Switch { on: App.on; toggled(v) => { App.power(v); } } }
+                Text { text: App.on ? "On" : "Off"; color: white; vertical-alignment: center; }
+                for l in App.lamps: TextButton { label: l.label; fill: l.on ? Look.accent : Look.control; clicked => { App.lamp(l.address); } }
+                Press {
+                    name: "Find lights"; width: 42px; height: 36px;
+                    clicked => { App.find(); }
+                    Icon { text: "\u{E30C}"; font-size: 18px; }
+                }
+            }
+            if App.page == 3: ScrollView { vertical-stretch: 1; VerticalLayout { alignment: start; PresetsPage {} } }
+            if App.page != 3 && root.wide: HorizontalLayout {
+                vertical-stretch: 1;
+                spacing: 12px;
+                ScrollView {
+                    width: 340px;
+                    VerticalLayout { alignment: start; padding-right: 12px; padding-bottom: 12px; spacing: 12px; Quick {} Controls {} }
+                }
+                ScrollView {
+                    horizontal-stretch: 1;
+                    VerticalLayout {
+                        alignment: start;
+                        if App.page == 2: Tiles {}
+                        if App.page != 2: Preview {}
+                    }
+                }
+            }
+            if App.page != 3 && !root.wide: ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 12px;
+                    if App.page == 2: Tiles {}
+                    Controls {}
+                    Quick {}
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                VerticalLayout { alignment: center; Rectangle { width: 8px; height: 8px; border-radius: 4px; background: App.connected ? #4ad28a : #f0b44c; } }
+                Text { text: App.status; color: Look.weak; font-size: 12px; }
+            }
+        }
+    }
+}

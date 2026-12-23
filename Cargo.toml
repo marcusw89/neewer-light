@@ -11,8 +11,7 @@ path = "main.rs"
 
 [dependencies]
 bluer = { version = "0.17", features = ["bluetoothd"] }
-eframe = "0.38"
-egui-phosphor = "0.15"
 futures = "0.3"
+iced = { version = "0.14", features = ["canvas", "tokio"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "signal", "sync", "time"] }

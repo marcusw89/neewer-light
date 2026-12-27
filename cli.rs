@@ -55,6 +55,19 @@ pub fn settled(active: &mut bool, previous: &mut bool, reading: bool) -> bool {
     flip
 }
 
+/// Put the light where the camera wants it. `ours`: the watcher switched it on and has not yet
+/// managed to switch it off, so a failed "off" is tried again after the next camera use.
+pub fn follow(ours: &mut bool, active: bool, on: bool, switch: impl FnOnce(bool) -> Result<(), String>) -> Result<(), String> {
+    if active {
+        switch(true)?;
+        *ours |= !on;
+    } else if *ours {
+        switch(false)?;
+        *ours = false;
+    }
+    Ok(())
+}
+
 /// Light on while a camera is in use. A light that was already on is left on.
 /// When stopped (logout, `systemctl stop`), switches off a light it switched on.
 pub fn watch() -> Result<(), String> {
@@ -67,19 +80,12 @@ pub fn watch() -> Result<(), String> {
     loop {
         let stopped = runtime.block_on(async { tokio::time::timeout(Duration::from_secs(2), stop.recv()).await.is_ok() });
         if stopped {
-            return if active && ours { lock().and_then(|_lock| switch(false)) } else { Ok(()) };
+            return if ours { lock().and_then(|_lock| switch(false)) } else { Ok(()) };
         }
         if !settled(&mut active, &mut previous, camera_in_use()) {
             continue;
         }
-        let result = lock().and_then(|_lock| {
-            if active {
-                ours = !is_on();
-            } else if !ours {
-                return Ok(());
-            }
-            switch(active)
-        });
+        let result = lock().and_then(|_lock| follow(&mut ours, active, is_on(), switch));
         if let Err(error) = result {
             eprintln!("{error}");
         }
@@ -96,7 +102,7 @@ pub fn run_command(args: &[String]) -> Result<(), String> {
         Some("preset") => load_presets(&presets_path()).map_err(|e| format!("Could not read presets: {e}"))?,
         _ => Presets::new(),
     };
-    let mut last = load_presets(&last_path()).unwrap_or_default();
+    let mut last: Presets = load_own(&last_path(), load_presets);
     let (action, used) = parse_args(args, &presets, &last, is_on())?;
     if let Action::Power(on) = action {
         return switch(on);
@@ -141,6 +147,22 @@ mod tests {
         let mut welding = ("effect".to_string(), vec![5, 10, 30, 56, 50, 5]); // "low" comes before "bri"
         step(&mut welding, true);
         assert_eq!(welding.1, [5, 10, 40, 56, 50, 5]);
+    }
+
+    #[test]
+    fn watcher_still_owns_a_light_it_failed_to_switch_off() {
+        let (ok, fail) = (|_| Ok(()), |_| Err("unreachable".to_string()));
+        let mut ours = false;
+        follow(&mut ours, true, false, ok).unwrap();
+        assert!(follow(&mut ours, false, true, fail).is_err());
+        follow(&mut ours, true, true, ok).unwrap(); // still saved as on
+        assert!(ours);
+        follow(&mut ours, false, true, ok).unwrap();
+        assert!(!ours);
+        // already on before the camera: left alone; a failed "on" claims nothing
+        follow(&mut ours, true, true, ok).unwrap();
+        assert!(!ours);
+        assert!(follow(&mut ours, true, false, fail).is_err() && !ours);
     }
 
     #[test]

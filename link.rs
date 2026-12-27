@@ -1,5 +1,5 @@
 //! The Bluetooth connection.
-use std::{sync::{Arc, Mutex}, time::Duration};
+use std::{io, sync::{Arc, Mutex}, time::Duration};
 
 use bluer::{Adapter, AdapterEvent, Address, Device, Uuid, gatt::{WriteOp, remote::{Characteristic, CharacteristicWriteRequest}}};
 use eframe::egui;
@@ -10,6 +10,9 @@ use crate::{lights::{self, Action, Model}, protocol::Kind, store::{Devices, load
 
 pub const WRITE_UUID: Uuid = Uuid::from_u128(0x69400002_b5a3_f393_e0a9_e50e24dcca99);
 
+/// BlueZ's own limit is two minutes, and hotkey presses queue behind a stuck connection.
+const CONNECT_LIMIT: Duration = Duration::from_secs(30);
+
 pub enum Request {
     Send(Action),
     /// Connect to newly ticked lights, drop unticked ones and look for new ones.
@@ -17,8 +20,14 @@ pub enum Request {
 }
 
 pub fn switch(on: bool) -> Result<(), String> {
-    send_once(Action::Power(on))?;
-    save_power(on).map_err(|e| format!("Could not save the power state: {e}"))
+    send_once(Action::Power(on))
+}
+
+/// The saved power state follows what reached a light, not what was asked for.
+fn record_power(delivered: Result<(), String>, action: &Action, save: impl FnOnce(bool) -> io::Result<()>) -> Result<(), String> {
+    delivered?;
+    let Action::Power(on) = action else { return Ok(()) };
+    save(*on).map_err(|e| format!("Could not save the power state: {e}"))
 }
 
 #[derive(Clone)]
@@ -58,8 +67,9 @@ async fn discover(adapter: &Adapter, wanted: &[String], search: bool) -> bluer::
     // A light already connected to this PC does not advertise, so look there first.
     for address in adapter.device_addresses().await? {
         let device = adapter.device(address)?;
-        if let Some(name) = device.name().await?.filter(|n| lights::is_light(n)) {
-            if device.is_connected().await? {
+        // a device can vanish mid-search, after which asking about it fails: skip it
+        if let Some(name) = device.name().await.ok().flatten().filter(|n| lights::is_light(n)) {
+            if device.is_connected().await.unwrap_or(false) {
                 found.push((device, name));
             }
         }
@@ -78,8 +88,8 @@ async fn discover(adapter: &Adapter, wanted: &[String], search: bool) -> bluer::
         if let AdapterEvent::DeviceAdded(address) = event {
             let device = adapter.device(address)?;
             // BlueZ remembers absent devices; only one that is advertising has a signal strength.
-            if found.iter().all(|f| f.0.address() != address) && device.rssi().await?.is_some() {
-                if let Some(name) = device.name().await?.filter(|n| lights::is_light(n)) {
+            if found.iter().all(|f| f.0.address() != address) && device.rssi().await.ok().flatten().is_some() {
+                if let Some(name) = device.name().await.ok().flatten().filter(|n| lights::is_light(n)) {
                     found.push((device, name));
                 }
             }
@@ -91,16 +101,26 @@ async fn discover(adapter: &Adapter, wanted: &[String], search: bool) -> bluer::
     Ok(found)
 }
 
-async fn connect(device: Device, name: String) -> bluer::Result<Option<Light>> {
-    let opened = !device.is_connected().await?;
-    if opened {
+async fn connect(device: Device, name: String) -> Result<Option<Light>, String> {
+    let opened = !device.is_connected().await.map_err(|e| e.to_string())?;
+    let found = tokio::time::timeout(CONNECT_LIMIT, control_channel(&device, opened)).await;
+    if opened && !matches!(found, Ok(Ok(Some(_)))) {
+        let _ = device.disconnect().await; // also cancels a pending connect; frees it for the phone app
+    }
+    let Ok(found) = found else { return Err("timed out connecting".into()) };
+    let Some(characteristic) = found.map_err(|e| e.to_string())? else { return Ok(None) };
+    let (address, model) = (device.address(), lights::model(&name));
+    Ok(Some(Light { address, name, model, device, characteristic, opened }))
+}
+
+async fn control_channel(device: &Device, open: bool) -> bluer::Result<Option<Characteristic>> {
+    if open {
         device.connect().await?;
     }
     for service in device.services().await? {
         for characteristic in service.characteristics().await? {
             if characteristic.uuid().await? == WRITE_UUID {
-                let (address, model) = (device.address(), lights::model(&name));
-                return Ok(Some(Light { address, name, model, device, characteristic, opened }));
+                return Ok(Some(characteristic));
             }
         }
     }
@@ -156,13 +176,18 @@ async fn sync(links: &mut Vec<Light>, status: &Status, search: bool) -> Result<(
     Ok(())
 }
 
+/// After reconnecting, lights that came back are tried again; the rest stay reported.
+fn keep_missing(failed: &mut Vec<(Address, String)>, back: &[Address]) {
+    failed.retain(|f| !back.contains(&f.0));
+}
+
 /// Send to every light that can do it. Fails only if none took it.
 async fn deliver(action: &Action, links: &mut Vec<Light>, status: &Status) -> Result<(), String> {
     let request = CharacteristicWriteRequest { op_type: WriteOp::Command, ..Default::default() };
     let (mut sent, mut failed) = (Vec::new(), Vec::new());
     // a second round reconnects and tries the ones that failed
     for round in 0..2 {
-        failed.clear();
+        keep_missing(&mut failed, &links.iter().map(|l| l.address).collect::<Vec<_>>());
         for light in links.iter() {
             let packets = light.model.encode(action, light.address.0);
             if packets.is_empty() || sent.contains(&light.address) {
@@ -234,10 +259,11 @@ pub async fn run_link(mut requests: UnboundedReceiver<Request>, status: Status) 
                         lost |= !light.device.is_connected().await.unwrap_or(false);
                     }
                     let ready = if lost { sync(&mut links, &status, false).await } else { Ok(()) };
-                    match ready {
+                    let delivered = match ready {
                         Ok(()) => deliver(&action, &mut links, &status).await,
                         error => error,
-                    }
+                    };
+                    record_power(delivered, &action, save_power)
                 }
             };
         }
@@ -270,6 +296,27 @@ pub fn send_once(action: Action) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreached_lights_stay_reported() {
+        let (back, gone) = (Address::new([1; 6]), Address::new([2; 6]));
+        let mut failed = vec![(back, "back".to_string()), (gone, "gone".to_string())];
+        keep_missing(&mut failed, &[back]);
+        assert_eq!(failed, [(gone, "gone".to_string())]);
+    }
+
+    #[test]
+    fn power_is_saved_only_once_delivered() {
+        let mut saved = Vec::new();
+        let mut record = |delivered, action| record_power(delivered, &action, |on| {
+            saved.push(on);
+            Ok(())
+        });
+        assert!(record(Err("no light".into()), Action::Power(true)).is_err());
+        assert!(record(Ok(()), Action::White([30, 5600])).is_ok());
+        assert!(record(Ok(()), Action::Power(false)).is_ok());
+        assert_eq!(saved, [false]);
+    }
 
     #[test]
     fn newest_command_of_each_kind_wins() {

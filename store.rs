@@ -68,7 +68,21 @@ pub fn devices_path() -> PathBuf {
 }
 
 pub fn load_devices() -> Devices {
-    fs::read_to_string(devices_path()).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+    load_own(&devices_path(), |path| Ok(serde_json::from_str(&fs::read_to_string(path)?)?))
+}
+
+/// For files the app rewrites by itself: a damaged one is set aside as `.bad`, not saved over.
+pub fn load_own<T: Default>(path: &Path, load: impl FnOnce(&Path) -> io::Result<T>) -> T {
+    load(path).unwrap_or_else(|error| {
+        if matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) {
+            let aside = path.with_extension("json.bad");
+            eprintln!("{} is damaged ({error}), moving it to {}", path.display(), aside.display());
+            if let Err(error) = fs::rename(path, aside) {
+                eprintln!("Could not move it: {error}");
+            }
+        }
+        T::default()
+    })
 }
 
 pub fn save_devices(devices: &Devices) -> io::Result<()> {
@@ -129,6 +143,10 @@ mod tests {
             fs::write(&path, bad).unwrap();
             assert!(load_presets(&path).is_err(), "{bad}");
         }
+        // a file the app rewrites itself is kept aside when damaged
+        assert!(load_own::<Presets>(&path, load_presets).is_empty());
+        assert_eq!(fs::read_to_string(path.with_extension("json.bad")).unwrap(), "{");
+        assert!(!path.exists());
         fs::remove_dir_all(folder).unwrap();
     }
 }

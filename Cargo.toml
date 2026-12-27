@@ -1,7 +1,8 @@
 [package]
 name = "neewer-light"
-version = "2.5.0"
+version = "2.5.1"
 edition = "2024"
+rust-version = "1.96"
 license = "GPL-3.0-or-later"
 
 # Sources sit at the top level: makepkg uses ./src as its own work folder.

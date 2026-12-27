@@ -1,4 +1,4 @@
-//! Control a NEEWER-GL1C light over Bluetooth LE.
+//! Control Neewer lights over Bluetooth LE.
 // the modules sit beside this file: makepkg uses ./src as its own work folder
 mod cli;
 mod lights;

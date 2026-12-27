@@ -252,7 +252,8 @@ impl App {
     fn reload(&mut self) {
         let path = last_path();
         self.seen = modified(&path);
-        if let Ok(last) = load_presets(&path) {
+        {
+            let last: Presets = load_own(&path, load_presets);
             for key in ["colour", "white", "effect", "scene", "last"] {
                 if let Some((mode, values)) = last.get(key) {
                     self.show(mode, values);
@@ -288,13 +289,6 @@ impl App {
         }
         if kind.is_some() {
             self.unsaved.set(kind);
-        }
-    }
-
-    fn power(&self, on: bool) {
-        self.send(Action::Power(on));
-        if let Err(error) = save_power(on) {
-            self.status.set(format!("Could not save the power state: {error}"));
         }
     }
 
@@ -558,10 +552,10 @@ impl eframe::App for App {
                 ui.heading("Neewer Light");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add(egui::Button::new("Off").min_size(vec2(64.0, 34.0))).clicked() {
-                        self.power(false);
+                        self.send(Action::Power(false));
                     }
                     if ui.add(accent_button("On").min_size(vec2(64.0, 34.0))).clicked() {
-                        self.power(true);
+                        self.send(Action::Power(true));
                     }
                 });
             });

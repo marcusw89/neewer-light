@@ -68,11 +68,10 @@ async fn discover(adapter: &Adapter, wanted: &[String], search: bool) -> bluer::
     for address in adapter.device_addresses().await? {
         let device = adapter.device(address)?;
         // a device can vanish mid-search, after which asking about it fails: skip it
-        if let Some(name) = device.name().await.ok().flatten().filter(|n| lights::is_light(n)) {
-            if device.is_connected().await.unwrap_or(false) {
+        if let Some(name) = device.name().await.ok().flatten().filter(|n| lights::is_light(n))
+            && device.is_connected().await.unwrap_or(false) {
                 found.push((device, name));
             }
-        }
     }
     let all = |found: &[(Device, String)]| !wanted.is_empty() && wanted.iter().all(|w| found.iter().any(|f| f.0.address().to_string() == *w));
     if !search && all(&found) {
@@ -88,11 +87,10 @@ async fn discover(adapter: &Adapter, wanted: &[String], search: bool) -> bluer::
         if let AdapterEvent::DeviceAdded(address) = event {
             let device = adapter.device(address)?;
             // BlueZ remembers absent devices; only one that is advertising has a signal strength.
-            if found.iter().all(|f| f.0.address() != address) && device.rssi().await.ok().flatten().is_some() {
-                if let Some(name) = device.name().await.ok().flatten().filter(|n| lights::is_light(n)) {
+            if found.iter().all(|f| f.0.address() != address) && device.rssi().await.ok().flatten().is_some()
+                && let Some(name) = device.name().await.ok().flatten().filter(|n| lights::is_light(n)) {
                     found.push((device, name));
                 }
-            }
         }
         if !search && all(&found) {
             break;

@@ -64,6 +64,7 @@ An open window follows along.
 
 The light comes on a few seconds after a camera opens and goes off after it closes.
 A light you had already switched on stays on.
+If the light cannot be reached, it is tried again while the camera stays open.
 
 Command format follows [NeewerLite](https://github.com/keefo/NeewerLite).
 

@@ -36,6 +36,9 @@ pub fn parse_args(args: &[String], presets: &Presets, last: &Presets, on: bool) 
     }
 }
 
+/// Readings (2 s apart) between tries, so hotkeys get the lock in between.
+const RETRY_AFTER: u32 = 5;
+
 /// Whether any of this user's processes has a camera open.
 // shortcut: polls every open file; watch the device with inotify if this ever shows up in CPU use
 pub fn camera_in_use() -> bool {
@@ -68,6 +71,17 @@ pub fn follow(ours: &mut bool, active: bool, on: bool, switch: impl FnOnce(bool)
     Ok(())
 }
 
+/// Whether to act now: the camera just flipped, or it is still in use and the light has not been
+/// reached. `waited` counts readings since a failure; None means nothing failed.
+pub fn due(flipped: bool, active: bool, waited: &mut Option<u32>) -> bool {
+    if flipped {
+        return true;
+    }
+    let Some(readings) = waited.as_mut().filter(|_| active) else { return false };
+    *readings += 1;
+    *readings >= RETRY_AFTER
+}
+
 /// Light on while a camera is in use. A light that was already on is left on.
 /// When stopped (logout, `systemctl stop`), switches off a light it switched on.
 pub fn watch() -> Result<(), String> {
@@ -77,15 +91,18 @@ pub fn watch() -> Result<(), String> {
         signal(SignalKind::terminate()).map_err(|e| e.to_string())?
     };
     let (mut active, mut previous, mut ours) = (false, false, false);
+    let mut waited = None;
     loop {
         let stopped = runtime.block_on(async { tokio::time::timeout(Duration::from_secs(2), stop.recv()).await.is_ok() });
         if stopped {
             return if ours { lock().and_then(|_lock| switch(false)) } else { Ok(()) };
         }
-        if !settled(&mut active, &mut previous, camera_in_use()) {
+        let flipped = settled(&mut active, &mut previous, camera_in_use());
+        if !due(flipped, active, &mut waited) {
             continue;
         }
         let result = lock().and_then(|_lock| follow(&mut ours, active, is_on(), switch));
+        waited = result.is_err().then_some(0);
         if let Err(error) = result {
             eprintln!("{error}");
         }
@@ -163,6 +180,16 @@ mod tests {
         follow(&mut ours, true, true, ok).unwrap();
         assert!(!ours);
         assert!(follow(&mut ours, true, false, fail).is_err() && !ours);
+    }
+
+    #[test]
+    fn failure_is_retried_while_the_camera_is_on() {
+        let mut waited = Some(0);
+        let tries = [(); 5].map(|_| due(false, true, &mut waited));
+        assert_eq!(tries, [false, false, false, false, true]);
+        assert!(!due(false, false, &mut Some(9))); // camera closed
+        assert!(!due(false, true, &mut None)); // nothing failed
+        assert!(due(true, false, &mut None));
     }
 
     #[test]

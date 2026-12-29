@@ -468,11 +468,10 @@ impl App {
                     changed = true;
                 }
             }
-            if ui.button("Find lights").clicked() {
-                if let Some(commands) = &self.commands {
+            if ui.button("Find lights").clicked()
+                && let Some(commands) = &self.commands {
                     let _ = commands.send(Request::Sync);
                 }
-            }
         });
         if changed {
             if let Err(error) = save_devices(&self.devices) {
